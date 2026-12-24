@@ -57,7 +57,7 @@ func New(base string, token secret.Value) *Client {
 		// 저장소 이름 변경에 따른 같은 호스트의 이동만 따라간다.
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 5 || req.URL.Host != via[0].URL.Host || req.URL.Scheme != via[0].URL.Scheme {
-				return errors.New("허용하지 않는 리다이렉트")
+				return errors.New("refused redirect to another host")
 			}
 			return nil
 		},
@@ -78,16 +78,18 @@ func (c *Client) RateLimit() *model.RateLimit {
 
 type apiError struct{ status int }
 
-func (e *apiError) Error() string {
+func (e *apiError) Error() string { return e.Message().String() }
+
+func (e *apiError) Message() model.Message {
 	switch e.status {
 	case http.StatusUnauthorized:
-		return "토큰이 유효하지 않거나 만료되었습니다"
+		return model.Message{Code: model.MsgAuth}
 	case http.StatusForbidden:
-		return "권한이 부족합니다. 토큰의 읽기 권한과 조직의 SSO 승인을 확인하세요"
+		return model.Message{Code: model.MsgForbidden}
 	case http.StatusNotFound:
-		return "저장소를 찾을 수 없습니다. 이름과 토큰의 저장소 접근 범위를 확인하세요"
+		return model.Message{Code: model.MsgNotFound}
 	default:
-		return fmt.Sprintf("GitHub API가 HTTP %d로 응답했습니다", e.status)
+		return model.Message{Code: model.MsgHTTPStatus, Arg: strconv.Itoa(e.status)}
 	}
 }
 
@@ -119,7 +121,7 @@ func (c *Client) get(ctx context.Context, path string, out any) error {
 		if ue, ok := errors.AsType[*url.Error](err); ok {
 			err = ue.Err
 		}
-		return fmt.Errorf("GitHub에 연결하지 못했습니다: %w", err)
+		return model.NewProblem(model.MsgNetwork, err.Error())
 	}
 	defer resp.Body.Close()
 	c.recordRate(resp.Header)
@@ -132,10 +134,10 @@ func (c *Client) get(ctx context.Context, path string, out any) error {
 	case resp.StatusCode == http.StatusOK:
 		body, err := io.ReadAll(io.LimitReader(resp.Body, maxBody))
 		if err != nil {
-			return fmt.Errorf("GitHub 응답을 읽지 못했습니다: %w", err)
+			return model.NewProblem(model.MsgNetwork, err.Error())
 		}
 		if err := json.Unmarshal(body, out); err != nil {
-			return fmt.Errorf("GitHub 응답 형식을 해석하지 못했습니다: %w", err)
+			return model.NewProblem(model.MsgBadResponse, err.Error())
 		}
 		if etag := resp.Header.Get("ETag"); etag != "" {
 			c.store(path, cached{etag, body, time.Now()})
@@ -321,7 +323,7 @@ func (c *Client) listRuns(ctx context.Context, src runSource, path, branch strin
 // 그래도 결과를 알 수 없으면 Unconfirmed에 남겨 저장소가 정상으로 보이지 않게 한다.
 func (c *Client) fillMissing(ctx context.Context, src runSource, active []workflow, known bool, data *model.RepoData) error {
 	if !known {
-		data.Unconfirmed = append(data.Unconfirmed, model.WorkflowRef{Name: "워크플로 목록 조회 실패"})
+		data.Unconfirmed = append(data.Unconfirmed, model.WorkflowRef{})
 		return nil
 	}
 	latest := report.LatestConclusive(data.Runs)
@@ -353,11 +355,11 @@ func fatal(ctx context.Context, err error) bool {
 	return limited || ctx.Err() != nil
 }
 
-func deploymentsMessage(err error) string {
+func deploymentsMessage(err error) model.Message {
 	if ae, ok := errors.AsType[*apiError](err); ok && (ae.status == http.StatusForbidden || ae.status == http.StatusNotFound) {
-		return "배포 조회 권한이 없습니다. 토큰에 Deployments 읽기 권한을 추가하세요"
+		return model.Message{Code: model.MsgDeploymentsForbidden}
 	}
-	return err.Error()
+	return model.MessageOf(err)
 }
 
 type workflow struct {

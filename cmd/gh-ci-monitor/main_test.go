@@ -208,9 +208,9 @@ func TestCheckReportsUnconfirmed(t *testing.T) {
 	printSummary(&b, model.Snapshot{Repos: []model.RepoStatus{{
 		Owner: "a", Name: "b", Health: model.HealthUnconfirmed,
 		Workflows:   []model.WorkflowStatus{{Name: "Weekly", Health: model.HealthUnconfirmed}},
-		Deployments: []model.Deployment{{Environment: "workers", Source: model.DeployFromActions, State: "unconfirmed", Detail: "이유"}},
+		Deployments: []model.Deployment{{Environment: "workers", Source: model.DeployFromActions, State: "unconfirmed", Detail: model.Message{Code: model.MsgJobMissing, Arg: "deploy-x"}}},
 	}}})
-	for _, want := range []string{"[미확인] a/b", "Weekly", "workers", "이유"} {
+	for _, want := range []string{"[미확인] a/b", "Weekly", "workers", "deploy-x"} {
 		if !strings.Contains(b.String(), want) {
 			t.Errorf("%q 없음: %s", want, b.String())
 		}

@@ -100,12 +100,12 @@ func TestFetchErrorKeepsPreviousDataAsStale(t *testing.T) {
 	s.errs[app.Key()] = errors.New("연결 실패")
 	m.Poll(context.Background())
 	r := m.Snapshot().Repos[0]
-	if r.Health != model.HealthPassing || !r.Stale || r.Error != "연결 실패" {
+	if r.Health != model.HealthPassing || !r.Stale || r.Error.String() != "연결 실패" {
 		t.Errorf("repo=%+v", r)
 	}
 	delete(s.errs, app.Key())
 	m.Poll(context.Background())
-	if r := m.Snapshot().Repos[0]; r.Stale || r.Error != "" {
+	if r := m.Snapshot().Repos[0]; r.Stale || !r.Error.IsZero() {
 		t.Errorf("복구 후에도 오류가 남음: %+v", r)
 	}
 }
@@ -190,7 +190,7 @@ func TestFailedDeliveryIsRetriedPerChannel(t *testing.T) {
 	m.Poll(context.Background())
 	s.data[app.Key()] = appData(2, "failure")
 	m.Poll(context.Background())
-	if errs := m.Snapshot().NotifyErrors; len(errs) != 1 || !strings.Contains(errs[0], "B") {
+	if errs := m.Snapshot().NotifyErrors; len(errs) != 1 || errs[0].Channel != "B" {
 		t.Errorf("notify errors=%v", errs)
 	}
 	bad.err = nil
@@ -300,5 +300,54 @@ func TestPrivateReposReadsLastKnownVisibility(t *testing.T) {
 	}
 	if got, err := PrivateRepos(filepath.Join(t.TempDir(), "none")); err != nil || len(got) != 0 {
 		t.Errorf("got=%v err=%v", got, err)
+	}
+}
+
+func TestQueuedPublicEventIsRedactedWhenVisibilityChanges(t *testing.T) {
+	public := func(id int64, conclusion string) model.RepoData {
+		d := appData(id, conclusion)
+		d.Private = false
+		return d
+	}
+	for name, tt := range map[string]struct {
+		change func(*source)
+		detail bool
+	}{
+		"계속 Public":  {func(*source) {}, true},
+		"Private 전환": {func(s *source) { s.data[app.Key()] = appData(2, "failure") }, false},
+		"공개 여부 미확인":  {func(s *source) { s.errs[app.Key()] = errors.New("404") }, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, r := newSource(public(1, "success")), &recorder{name: "A", err: errors.New("down")}
+			m := mustNew(t, opts(s, "", r))
+			m.Poll(context.Background())
+			s.data[app.Key()] = public(2, "failure")
+			m.Poll(context.Background()) // Public일 때 감지했지만 전송 실패
+			tt.change(s)
+			r.err = nil
+			m.Poll(context.Background())
+			if len(r.got) != 1 || (r.got[0].Repo == "octo/app") != tt.detail {
+				t.Errorf("sent=%+v, want detail=%v", r.got, tt.detail)
+			}
+		})
+	}
+}
+
+func TestEventIsRedactedWhenAnotherBranchEntryIsPrivate(t *testing.T) {
+	rel := model.RepoRef{Owner: "Octo", Name: "App", Branch: "rel"}
+	pub := appData(1, "success")
+	pub.Private = false
+	s, r := newSource(pub), &recorder{name: "A"}
+	s.data[rel.Key()] = model.RepoData{Ref: rel, Private: true}
+	o := opts(s, "", r)
+	o.Refs = append(o.Refs, rel)
+	m := mustNew(t, o)
+	m.Poll(context.Background())
+	bad := appData(2, "failure")
+	bad.Private = false
+	s.data[app.Key()] = bad
+	m.Poll(context.Background())
+	if len(r.got) != 1 || r.got[0].Repo == "octo/app" {
+		t.Errorf("sent=%+v", r.got)
 	}
 }

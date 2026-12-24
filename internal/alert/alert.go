@@ -39,7 +39,7 @@ func runKey(r model.Run) string { return fmt.Sprintf("%d.%d", r.ID, r.Attempt) }
 func Detect(prev State, data model.RepoData, now time.Time) (State, []model.Event) {
 	next := State{
 		RunsReady: true, SeenRuns: map[string]time.Time{}, Last: map[int64]LastSeen{},
-		DeploysReady: prev.DeploysReady || data.DeploymentsError == "", SeenDeploys: slices.Clone(prev.SeenDeploys),
+		DeploysReady: prev.DeploysReady || data.DeploymentsError.IsZero(), SeenDeploys: slices.Clone(prev.SeenDeploys),
 	}
 	for key, done := range prev.SeenRuns {
 		if now.Sub(done) <= maxAge {

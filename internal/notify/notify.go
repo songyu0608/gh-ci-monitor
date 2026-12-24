@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -65,7 +66,7 @@ func (h hook) Send(ctx context.Context, e model.Event) error {
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, h.url.Reveal(), bytes.NewReader(body))
 	if err != nil {
-		return errors.New("Webhook URL 형식이 올바르지 않음")
+		return model.NewProblem(model.MsgHookURL, "")
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "gh-ci-monitor")
@@ -75,12 +76,12 @@ func (h hook) Send(ctx context.Context, e model.Event) error {
 		if ue, ok := errors.AsType[*url.Error](err); ok {
 			err = ue.Err
 		}
-		return fmt.Errorf("연결 실패: %w", err)
+		return model.NewProblem(model.MsgHookNetwork, err.Error())
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 	if resp.StatusCode/100 != 2 {
-		return fmt.Errorf("HTTP %d 응답", resp.StatusCode)
+		return model.NewProblem(model.MsgHookStatus, strconv.Itoa(resp.StatusCode))
 	}
 	return nil
 }

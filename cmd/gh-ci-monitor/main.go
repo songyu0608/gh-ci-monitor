@@ -327,12 +327,16 @@ func printSummary(w io.Writer, snap model.Snapshot) {
 			fmt.Fprint(w, "  실행 중")
 		}
 		fmt.Fprintln(w)
-		if r.Error != "" {
+		if !r.Error.IsZero() {
 			fmt.Fprintf(w, "    %s\n", r.Error)
 		}
 		for _, wf := range r.Workflows {
 			if wf.Health == model.HealthUnconfirmed {
-				fmt.Fprintf(w, "    %s 최신 결과를 확인하지 못함\n", wf.Name)
+				name := wf.Name
+				if name == "" {
+					name = "일부 워크플로(목록 조회 실패)"
+				}
+				fmt.Fprintf(w, "    %s: 최신 결과를 확인하지 못함\n", name)
 			}
 			if wf.Health != model.HealthFailing {
 				continue
@@ -351,12 +355,12 @@ func printSummary(w io.Writer, snap model.Snapshot) {
 			if d.SHA != "" {
 				fmt.Fprintf(w, " (%s %.7s)", d.Ref, d.SHA)
 			}
-			if d.Detail != "" {
+			if !d.Detail.IsZero() {
 				fmt.Fprintf(w, " %s", d.Detail)
 			}
 			fmt.Fprintln(w)
 		}
-		if r.DeploymentsError != "" {
+		if !r.DeploymentsError.IsZero() {
 			fmt.Fprintf(w, "    배포: %s\n", r.DeploymentsError)
 		}
 	}

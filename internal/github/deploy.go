@@ -21,18 +21,18 @@ const (
 // 근거를 찾지 못하면 성공으로 추정하지 않고 이유와 함께 unconfirmed로 표시한다.
 func (c *Client) checkDeploy(ctx context.Context, src runSource, rule model.DeployRule, active []workflow, known bool, data model.RepoData, jobs *jobStore) (model.Deployment, error) {
 	d := model.Deployment{ID: "actions:" + rule.Name, Source: model.DeployFromActions, Environment: rule.Name, State: stateUnconfirmed}
-	unconfirmed := func(reason string) (model.Deployment, error) {
-		d.State, d.Detail = stateUnconfirmed, reason
+	unconfirmed := func(code, arg string) (model.Deployment, error) {
+		d.State, d.Detail = stateUnconfirmed, model.Message{Code: code, Arg: arg}
 		return d, nil
 	}
 	if !known {
-		return unconfirmed("워크플로 목록을 조회하지 못했습니다")
+		return unconfirmed(model.MsgWorkflowList, "")
 	}
 	i := slices.IndexFunc(active, func(w workflow) bool {
 		return strings.EqualFold(w.Name, rule.Workflow) || path.Base(w.Path) == rule.Workflow
 	})
 	if i < 0 {
-		return unconfirmed(fmt.Sprintf("활성 워크플로 %q을(를) 찾을 수 없습니다", rule.Workflow))
+		return unconfirmed(model.MsgWorkflowMissing, rule.Workflow)
 	}
 	runs := data.Runs
 	if rule.AnyRef {
@@ -41,13 +41,13 @@ func (c *Client) checkDeploy(ctx context.Context, src runSource, rule model.Depl
 			if fatal(ctx, err) {
 				return d, err
 			}
-			return unconfirmed("워크플로 실행을 조회하지 못했습니다")
+			return unconfirmed(model.MsgRunsFailed, "")
 		}
 		runs = list.runs
 	}
 	i = slices.IndexFunc(runs, func(r model.Run) bool { return r.WorkflowID == active[i].ID })
 	if i < 0 {
-		return unconfirmed("배포 워크플로의 실행을 찾지 못했습니다")
+		return unconfirmed(model.MsgRunsMissing, "")
 	}
 
 	r := runs[i]
@@ -69,7 +69,7 @@ func (c *Client) checkDeploy(ctx context.Context, src runSource, rule model.Depl
 		if fatal(ctx, err) {
 			return d, err
 		}
-		return unconfirmed("배포 Job을 조회하지 못했습니다")
+		return unconfirmed(model.MsgJobsFailed, "")
 	}
 	states := []string{}
 	for _, j := range list.jobs {
@@ -82,15 +82,15 @@ func (c *Client) checkDeploy(ctx context.Context, src runSource, rule model.Depl
 		}
 		states = append(states, jobState(j, rule.Step))
 	}
-	if len(states) == 0 {
-		if list.truncated {
-			return unconfirmed("Job이 많아 일부만 조회했고, 그 안에 배포 Job이 없습니다")
-		}
-		return unconfirmed(fmt.Sprintf("실행에 Job %q이(가) 없습니다", rule.Job))
-	}
 	d.State = worst(states)
-	if d.State == stateUnconfirmed {
-		return unconfirmed("배포 Job 또는 단계의 결과를 확인할 수 없습니다")
+	switch {
+	case d.State == "failure": // 일부만 봤더라도 실패는 확정이다
+	case list.truncated: // 뒷부분에 같은 매트릭스의 다른 Job이 있을 수 있다
+		return unconfirmed(model.MsgJobsPartial, "")
+	case len(states) == 0:
+		return unconfirmed(model.MsgJobMissing, rule.Job)
+	case d.State == stateUnconfirmed:
+		return unconfirmed(model.MsgResultUnknown, "")
 	}
 	return d, nil
 }

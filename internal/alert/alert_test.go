@@ -132,7 +132,7 @@ func TestDeploymentFailure(t *testing.T) {
 
 func TestDeploymentLookupErrorKeepsBaseline(t *testing.T) {
 	broken := data()
-	broken.DeploymentsError = "권한 없음"
+	broken.DeploymentsError = model.Message{Code: model.MsgDeploymentsForbidden}
 	failed := data()
 	failed.Deployments = []model.Deployment{deploy("1", "failure")}
 	// 처음부터 조회 실패였다면 이후 첫 성공 조회가 기준점이다.
@@ -153,7 +153,9 @@ func TestRunLeavingAndReenteringWindowIsNotReportedAgain(t *testing.T) {
 func TestActionsDeploymentFailure(t *testing.T) {
 	with := func(errMsg, state string) model.RepoData {
 		r := data()
-		r.DeploymentsError = errMsg
+		if errMsg != "" {
+			r.DeploymentsError = model.Message{Code: errMsg}
+		}
 		d := deploy("7.1:prod", state)
 		d.Source = model.DeployFromActions
 		r.Deployments = []model.Deployment{d}

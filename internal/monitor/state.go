@@ -11,7 +11,7 @@ import (
 	"github.com/songyu0608/gh-ci-monitor/internal/model"
 )
 
-const stateVersion = 2
+const stateVersion = 3
 
 // persisted는 재시작 후에도 유지할 내용이다. Private 저장소 이름과 커밋 제목이 들어 있으므로
 // 저장소 밖에 0600 권한으로 저장한다.
@@ -85,7 +85,11 @@ func PrivateRepos(path string) (map[string]bool, error) {
 		return nil, err
 	}
 	var st struct {
-		Repos map[string]model.RepoStatus `json:"repos"`
+		Repos map[string]struct {
+			Owner   string `json:"owner"`
+			Name    string `json:"name"`
+			Private bool   `json:"private"`
+		} `json:"repos"`
 	}
 	if err := json.Unmarshal(b, &st); err != nil {
 		return nil, err

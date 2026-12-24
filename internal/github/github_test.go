@@ -208,7 +208,7 @@ func TestDeploymentPermissionErrorIsPartial(t *testing.T) {
 	f.runs(runJSON(1, 1, "completed", "success", ""))
 	f.status["/repos/octo/app/deployments"] = 403
 	d := fetch(t, New(f.URL, secret.New("t")))
-	if d.DeploymentsError == "" || len(d.Runs) != 1 {
+	if d.DeploymentsError.IsZero() || len(d.Runs) != 1 {
 		t.Errorf("error=%q runs=%d", d.DeploymentsError, len(d.Runs))
 	}
 }
@@ -431,7 +431,7 @@ func TestDeployRules(t *testing.T) {
 			if got.State != tt.want || got.Source != model.DeployFromActions || got.Environment != tt.rule.Name {
 				t.Errorf("got=%+v, want state %s", got, tt.want)
 			}
-			if tt.want == "unconfirmed" && got.Detail == "" {
+			if tt.want == "unconfirmed" && got.Detail.IsZero() {
 				t.Error("확인하지 못한 이유가 필요하다")
 			}
 			if tt.want == "success" && (got.SHA != "abcdef1234567890" || got.Ref != "main") {
@@ -447,7 +447,7 @@ func TestDeployRuleSurvivesMissingDeploymentPermission(t *testing.T) {
 	f.status["/repos/octo/app/deployments"] = 403
 	c := New(f.URL, secret.New("t"))
 	c.DeployRules = map[string][]model.DeployRule{ref.Key(): {{Name: "x", Workflow: "CI"}}}
-	if d := fetch(t, c); len(d.Deployments) != 1 || d.DeploymentsError == "" {
+	if d := fetch(t, c); len(d.Deployments) != 1 || d.DeploymentsError.IsZero() {
 		t.Errorf("deployments=%+v error=%q", d.Deployments, d.DeploymentsError)
 	}
 }
@@ -464,5 +464,28 @@ func TestDeployRuleForAnyRefFindsTagRuns(t *testing.T) {
 	}
 	if len(d.Runs) != 0 {
 		t.Error("태그 실행이 브랜치 상태에 섞이면 안 된다")
+	}
+}
+
+func TestTruncatedJobListNeverConfirmsDeploySuccess(t *testing.T) {
+	// 매트릭스 Job이 조회하지 못한 뒷페이지에 더 있을 수 있다.
+	page := func(first string) string {
+		return `{"total_count":600,"jobs":[` + first + strings.Repeat(`,{"name":"ok","conclusion":"success"}`, 99) + `]}`
+	}
+	for name, tt := range map[string]struct{ job, want string }{
+		"보이는 배포 Job은 모두 성공": {`{"name":"deploy (eu)","conclusion":"success"}`, "unconfirmed"},
+		"보이는 배포 Job은 건너뜀":   {`{"name":"deploy (eu)","conclusion":"skipped"}`, "unconfirmed"},
+		"보이는 배포 Job이 실패":    {`{"name":"deploy (eu)","conclusion":"failure"}`, "failure"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFake(t)
+			f.runs(runJSON(7, 1, "completed", "success", ""))
+			f.bodies["/repos/octo/app/actions/runs/7/attempts/1/jobs"] = page(tt.job)
+			c := New(f.URL, secret.New("t"))
+			c.DeployRules = map[string][]model.DeployRule{ref.Key(): {{Name: "x", Workflow: "CI", Job: "deploy"}}}
+			if d := fetch(t, c).Deployments[0]; d.State != tt.want {
+				t.Errorf("state=%s, want %s", d.State, tt.want)
+			}
+		})
 	}
 }

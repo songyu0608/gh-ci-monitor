@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -54,7 +55,7 @@ type Monitor struct {
 	st         persisted
 	paused     time.Time
 	lastPoll   time.Time
-	notifyErrs map[string]string // 채널 → 마지막 오류
+	notifyErrs map[string]model.Message // 채널 → 마지막 오류
 }
 
 func New(opt Options) (*Monitor, error) {
@@ -65,7 +66,7 @@ func New(opt Options) (*Monitor, error) {
 	if corrupt {
 		opt.Logger.Warn("상태 파일을 해석할 수 없어 새로 시작합니다", "보관", opt.StatePath+".corrupt")
 	}
-	m := &Monitor{opt: opt, trigger: make(chan struct{}, 1), st: st, notifyErrs: map[string]string{}}
+	m := &Monitor{opt: opt, trigger: make(chan struct{}, 1), st: st, notifyErrs: map[string]model.Message{}}
 	m.prune()
 	return m, nil
 }
@@ -198,7 +199,7 @@ func (m *Monitor) apply(results []result, now time.Time) {
 				m.paused = rl.Until
 			}
 			r := m.st.Repos[key]
-			r.Error, r.Stale = res.err.Error(), !r.FetchedAt.IsZero()
+			r.Error, r.Stale = model.MessageOf(res.err), !r.FetchedAt.IsZero()
 			if !r.Stale {
 				r.Health = model.HealthError
 			}
@@ -239,23 +240,23 @@ func (m *Monitor) deliver(ctx context.Context, now time.Time) bool {
 	for _, n := range m.opt.Notifiers {
 		byName[n.Name()] = n
 	}
-	errs := map[string]string{}
+	errs := map[string]model.Message{}
 	left := []delivery{}
 	for _, d := range pending {
 		n, ok := byName[d.Channel]
 		if !ok || now.Sub(d.Event.OccurredAt) > pendingMaxAge {
 			continue
 		}
-		if errs[d.Channel] != "" { // 이미 실패한 채널에 연달아 요청하지 않는다
+		if !errs[d.Channel].IsZero() { // 이미 실패한 채널에 연달아 요청하지 않는다
 			left = append(left, d)
 			continue
 		}
 		e := d.Event
-		if e.Private && !m.opt.PrivateDetails {
+		if !m.opt.PrivateDetails && !m.knownPublic(e) {
 			e = notify.Redact(e)
 		}
 		if err := n.Send(ctx, e); err != nil {
-			errs[d.Channel] = err.Error()
+			errs[d.Channel] = model.MessageOf(err)
 			left = append(left, d)
 			m.opt.Logger.Warn("알림 전송 실패, 다음 조회 때 재시도", "채널", d.Channel, "원인", err)
 		}
@@ -264,6 +265,22 @@ func (m *Monitor) deliver(ctx context.Context, now time.Time) bool {
 	defer m.mu.Unlock()
 	m.st.Pending, m.notifyErrs = left, errs
 	return len(left) != len(pending)
+}
+
+// knownPublic은 이벤트의 저장소가 감지 당시에도 지금도 Public으로 확인되는지 알려 준다.
+// 전송을 기다리는 동안 Private으로 바뀌었거나 조회할 수 없게 되었다면 공개로 보지 않는다.
+func (m *Monitor) knownPublic(e model.Event) bool {
+	if e.Private {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, r := range m.st.Repos {
+		if strings.EqualFold(r.Owner+"/"+r.Name, e.Repo) && (r.Private || r.Stale || !r.Error.IsZero()) {
+			return false
+		}
+	}
+	return true
 }
 
 func (m *Monitor) save() {
@@ -293,8 +310,8 @@ func (m *Monitor) Snapshot() model.Snapshot {
 		s.Events = append(s.Events, e)
 	}
 	for _, n := range m.opt.Notifiers {
-		if msg := m.notifyErrs[n.Name()]; msg != "" {
-			s.NotifyErrors = append(s.NotifyErrors, n.Name()+": "+msg)
+		if msg := m.notifyErrs[n.Name()]; !msg.IsZero() {
+			s.NotifyErrors = append(s.NotifyErrors, model.NotifyError{Channel: n.Name(), Message: msg})
 		}
 	}
 	return s

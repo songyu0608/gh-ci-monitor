@@ -55,7 +55,7 @@ type deployment struct {
 type repo struct {
 	name        string
 	private     bool
-	err         string
+	err         string // 조회 실패를 보여 줄 메시지 코드
 	workflows   []workflow
 	unconfirmed []model.WorkflowRef
 	deploys     []deployment // 오래된 순서
@@ -68,9 +68,9 @@ var repos = []repo{
 		name: "storefront-web",
 		workflows: []workflow{
 			{name: "CI", offset: -25 * time.Minute, period: 95 * time.Minute, dur: 9 * time.Minute, number: 1284, event: "push",
-				fail: failure{"e2e (chromium)", "결제 흐름 시나리오 실행", 7, "failure"}, fails: at(0, -7, -15, -16), cancel: at(-4)},
+				fail: failure{"e2e (chromium)", "Run checkout scenario", 7, "failure"}, fails: at(0, -7, -15, -16), cancel: at(-4)},
 			{name: "Lint", offset: -25 * time.Minute, period: 95 * time.Minute, dur: 2 * time.Minute, number: 1301, event: "push",
-				fail: failure{"eslint", "규칙 검사", 4, "failure"}, fails: at(-11)},
+				fail: failure{"eslint", "Run eslint", 4, "failure"}, fails: at(-11)},
 		},
 		deploys: []deployment{
 			{env: "production", ref: "v2.14.0", start: -29 * time.Hour, end: -29*time.Hour + 6*time.Minute, state: "success"},
@@ -93,7 +93,7 @@ var repos = []repo{
 		name: "mobile-app",
 		workflows: []workflow{
 			{name: "iOS build", offset: -14 * time.Minute, period: 170 * time.Minute, dur: 27 * time.Minute, number: 417, event: "push",
-				fail: failure{"simulator-tests", "UI 테스트 실행", 9, "failure"}, fails: at(-2, -5, -6, -10, -13, -19, -21, -28)},
+				fail: failure{"simulator-tests", "Run UI tests", 9, "failure"}, fails: at(-2, -5, -6, -10, -13, -19, -21, -28)},
 			{name: "Android build", offset: -14 * time.Minute, period: 170 * time.Minute, dur: 18 * time.Minute, number: 420, event: "push",
 				fail: failure{"gradle", "assembleRelease", 6, "failure"}, fails: at(-9, -17)},
 		},
@@ -105,7 +105,7 @@ var repos = []repo{
 		workflows: []workflow{
 			// 데모를 켠 뒤 약 30초에 실패하고 몇 분 뒤 복구되어, 알림 동작을 바로 볼 수 있다.
 			{name: "CI", offset: -20 * time.Second, period: 4 * time.Minute, dur: 90 * time.Second, number: 3051, event: "push",
-				fail:  failure{"integration", "메시지 큐 연결 확인", 5, "failure"},
+				fail:  failure{"integration", "Check message queue", 5, "failure"},
 				fails: func(k int) bool { return k == -31 || k >= 0 && k%5 == 0 }},
 		},
 		deploys: []deployment{
@@ -129,9 +129,9 @@ var repos = []repo{
 		name: "data-pipeline", private: true,
 		workflows: []workflow{
 			{name: "Nightly validation", offset: -190 * time.Minute, period: 24 * time.Hour, dur: 60 * time.Minute, number: 118, event: "schedule",
-				fail: failure{"validate-partitions", "파티션 정합성 검사", 6, "timed_out"}, fails: at(0, -8)},
+				fail: failure{"validate-partitions", "Check partition integrity", 6, "timed_out"}, fails: at(0, -8)},
 			{name: "CI", offset: -7 * time.Hour, period: 9 * time.Hour, dur: 5 * time.Minute, number: 540, event: "push",
-				fail: failure{"pytest", "단위 테스트", 5, "failure"}, fails: at(-14)},
+				fail: failure{"pytest", "Run unit tests", 5, "failure"}, fails: at(-14)},
 		},
 	},
 	{
@@ -141,12 +141,13 @@ var repos = []repo{
 		},
 		deploys: []deployment{{env: "github-pages", ref: "main", start: -11 * time.Hour, end: -11*time.Hour + time.Minute, state: "success"}},
 	},
-	{name: "legacy-batch", private: true, err: "저장소를 찾을 수 없습니다. 이름과 토큰의 저장소 접근 범위를 확인하세요"},
+	{name: "legacy-batch", private: true, err: model.MsgNotFound},
 }
 
+// 커밋 제목과 단계 이름은 화면 언어와 관계없이 그대로 보이는 데이터이므로 영어로 쓴다.
 var titles = []string{
-	"장바구니 수량 변경 시 합계 재계산", "의존성 정기 업데이트", "재시도 간격을 지수 백오프로 변경", "로그에 요청 ID 추가",
-	"빈 응답 처리 누락 수정", "설정 로딩 순서 정리", "캐시 만료 조건 수정", "불필요한 쿼리 제거", "입력값 검증 강화", "타임존 변환 오류 수정",
+	"Recalculate cart total on quantity change", "Bump dependencies", "Use exponential backoff for retries", "Add request ID to logs",
+	"Handle empty responses", "Tidy up config loading order", "Fix cache expiry condition", "Remove redundant query", "Tighten input validation", "Fix time zone conversion",
 }
 
 var actors = []string{"demo-minji", "demo-haru", "demo-alex", "demo-bot"}
@@ -204,7 +205,7 @@ func (s *Source) Fetch(_ context.Context, ref model.RepoRef) (model.RepoData, er
 	}
 	r := repos[i]
 	if r.err != "" {
-		return model.RepoData{}, errors.New(r.err)
+		return model.RepoData{}, model.NewProblem(r.err, "")
 	}
 	now := s.Now()
 	data := model.RepoData{Ref: ref, Private: r.private, Branch: "main", Unconfirmed: r.unconfirmed}
@@ -232,7 +233,7 @@ func (s *Source) runs(name string, wfID int64, w workflow, now time.Time) []mode
 			Event: w.event, Actor: actors[h>>8%uint32(len(actors))], Status: "in_progress", CreatedAt: start, StartedAt: start,
 		}
 		if w.event == "schedule" {
-			run.Title, run.Actor = "정기 실행", "demo-bot"
+			run.Title, run.Actor = w.name, "demo-bot"
 		}
 		failed := w.fails(k)
 		dur := w.dur + w.dur*time.Duration(int(hash(w.name+name, k)%31)-15)/100

@@ -135,7 +135,7 @@ const (
 type Deployment struct {
 	ID          string    `json:"id"`
 	Source      string    `json:"source"`
-	Detail      string    `json:"detail,omitempty"` // 확인하지 못한 이유 등
+	Detail      Message   `json:"detail,omitzero"` // 확인하지 못한 이유 등
 	Environment string    `json:"environment"`
 	State       string    `json:"state"`
 	Ref         string    `json:"ref"`
@@ -151,7 +151,7 @@ func (d Deployment) Failed() bool { return d.State == "failure" || d.State == "e
 // WorkflowRef는 워크플로 하나를 가리킨다.
 type WorkflowRef struct {
 	ID   int64
-	Name string
+	Name string // 워크플로 목록 자체를 조회하지 못했으면 비어 있다
 }
 
 // RepoData는 Source가 저장소 하나에 대해 돌려주는 원본 데이터다. Runs는 최신순이다.
@@ -163,7 +163,7 @@ type RepoData struct {
 	Runs             []Run
 	Unconfirmed      []WorkflowRef // 활성이지만 최신 결과를 확인하지 못한 워크플로
 	Deployments      []Deployment  // 환경별 최신 1건
-	DeploymentsError string        // 비어 있지 않으면 GitHub 배포 기록 조회 실패
+	DeploymentsError Message       // 비어 있지 않으면 GitHub 배포 기록 조회 실패
 }
 
 type RateLimit struct {
@@ -199,13 +199,13 @@ type RepoStatus struct {
 	URL              string           `json:"url,omitempty"`
 	Health           Health           `json:"health"`
 	Running          bool             `json:"running"`
-	Error            string           `json:"error,omitempty"`
+	Error            Message          `json:"error,omitzero"`
 	Stale            bool             `json:"stale"` // 마지막 조회 실패로 이전 데이터를 보여 주는 중
 	FetchedAt        time.Time        `json:"fetched_at,omitzero"`
 	Workflows        []WorkflowStatus `json:"workflows"`
 	Runs             []Run            `json:"runs"`
 	Deployments      []Deployment     `json:"deployments"`
-	DeploymentsError string           `json:"deployments_error,omitempty"`
+	DeploymentsError Message          `json:"deployments_error,omitzero"`
 	Stats
 }
 
@@ -239,20 +239,19 @@ type Event struct {
 }
 
 type Snapshot struct {
-	Demo            bool         `json:"demo"`
-	Static          bool         `json:"static"` // 정적 데모 사이트. 시각은 GeneratedAt 기준으로 표시한다
-	GeneratedAt     time.Time    `json:"generated_at"`
-	PollIntervalSec int          `json:"poll_interval_sec"`
-	PausedUntil     time.Time    `json:"paused_until,omitzero"`
-	RateLimit       *RateLimit   `json:"rate_limit,omitempty"`
-	Repos           []RepoStatus `json:"repos"`
-	Events          []Event      `json:"events"` // 최신순
-	NotifyErrors    []string     `json:"notify_errors,omitempty"`
+	Demo            bool          `json:"demo"`
+	Static          bool          `json:"static"` // 정적 데모 사이트. 시각은 GeneratedAt 기준으로 표시한다
+	GeneratedAt     time.Time     `json:"generated_at"`
+	PollIntervalSec int           `json:"poll_interval_sec"`
+	PausedUntil     time.Time     `json:"paused_until,omitzero"`
+	RateLimit       *RateLimit    `json:"rate_limit,omitempty"`
+	Repos           []RepoStatus  `json:"repos"`
+	Events          []Event       `json:"events"` // 최신순
+	NotifyErrors    []NotifyError `json:"notify_errors,omitempty"`
 }
 
 // RateLimitError는 Until까지 모든 요청을 멈춰야 한다는 뜻이다.
 type RateLimitError struct{ Until time.Time }
 
-func (e *RateLimitError) Error() string {
-	return "GitHub API 요청 한도에 도달했습니다"
-}
+func (e *RateLimitError) Message() Message { return Message{Code: MsgRateLimited} }
+func (e *RateLimitError) Error() string    { return e.Message().String() }

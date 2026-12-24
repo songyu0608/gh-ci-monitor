@@ -6,43 +6,51 @@
 <meta name="referrer" content="no-referrer">
 <title>gh-ci-monitor</title>
 <link rel="icon" href="icon.svg" type="image/svg+xml">
+<script src="prefs.js"></script>
 <link rel="stylesheet" href="style.css">
+<script src="i18n.js" defer></script>
 <script src="app.js" defer></script>
 </head>
 <body>
 <header class="top">
   <p class="brand">gh-ci-monitor</p>
   <p class="updated" id="updated"></p>
-  <button type="button" id="notify" hidden>브라우저 알림 켜기</button>
-  <button type="button" id="refresh" hidden>지금 조회</button>
+  <div class="tabs" role="group" data-i18n-label="lang.label">
+    <button type="button" id="lang-ko" data-lang="ko" lang="ko">한국어</button>
+    <button type="button" id="lang-ja" data-lang="ja" lang="ja">日本語</button>
+    <button type="button" id="lang-en" data-lang="en" lang="en">English</button>
+  </div>
+  <button type="button" class="action" id="theme"></button>
+  <button type="button" class="action" id="notify" data-i18n="alerts.enable" hidden></button>
+  <button type="button" class="action" id="refresh" hidden></button>
 </header>
 <div id="notices" role="status"></div>
 <main>
   <section class="now" aria-labelledby="headline">
-    <h1 id="headline">상태를 불러오는 중입니다</h1>
+    <h1 id="headline"></h1>
     <p class="doubt" id="doubt"></p>
     <ul class="incidents" id="incidents"></ul>
   </section>
   <section class="board" aria-labelledby="board-title">
     <div class="board-head">
-      <h2 id="board-title">저장소</h2>
-      <div class="filters" role="group" aria-label="저장소 거르기" id="filters"></div>
+      <h2 id="board-title" data-i18n="repos.title"></h2>
+      <div class="tabs" role="group" data-i18n-label="filter.label" id="filters"></div>
     </div>
-    <ul class="legend" aria-label="막대 범례">
-      <li><i class="key success"></i>성공</li>
-      <li><i class="key failure"></i>실패</li>
-      <li><i class="key active"></i>진행 중</li>
-      <li><i class="key neutral"></i>취소 등</li>
-      <li class="hint">막대 높이는 워크플로별 실행시간, 오른쪽이 최신입니다</li>
+    <ul class="legend" data-i18n-label="legend.label">
+      <li><i class="key success"></i><span data-i18n="legend.success"></span></li>
+      <li><i class="key failure"></i><span data-i18n="legend.failure"></span></li>
+      <li><i class="key active"></i><span data-i18n="legend.active"></span></li>
+      <li><i class="key neutral"></i><span data-i18n="legend.neutral"></span></li>
+      <li class="hint" data-i18n="legend.hint"></li>
     </ul>
     <div id="repos"></div>
   </section>
   <section class="log" aria-labelledby="log-title">
-    <h2 id="log-title">알림 기록</h2>
+    <h2 id="log-title" data-i18n="events.title"></h2>
     <ol id="events"></ol>
   </section>
 </main>
 <div id="tip" role="tooltip" hidden></div>
-<noscript>이 화면을 보려면 JavaScript가 필요합니다.</noscript>
+<noscript>이 화면을 보려면 JavaScript가 필요합니다. / この画面の表示にはJavaScriptが必要です。 / This page needs JavaScript.</noscript>
 </body>
 </html>
