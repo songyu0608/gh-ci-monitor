@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -137,5 +138,47 @@ func TestExampleFileIsValid(t *testing.T) {
 	}
 	if string(b) != Example {
 		t.Error("config.example.json과 Example이 다르다")
+	}
+}
+
+func TestDeployRules(t *testing.T) {
+	c, err := Parse([]byte(`{"repositories":[{"name":"Octo/App","deploy":[{"name":"workers","workflow":"deploy.yml","job":"deploy","step":"Publish","any_ref":true}]}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := c.DeployRules["octo/app"]
+	if len(r) != 1 || r[0].Name != "workers" || r[0].Workflow != "deploy.yml" || r[0].Job != "deploy" || r[0].Step != "Publish" || !r[0].AnyRef {
+		t.Errorf("rules=%+v", r)
+	}
+	for name, rule := range map[string]string{
+		"이름 없음":      `{"workflow":"a"}`,
+		"워크플로 없음":    `{"name":"a"}`,
+		"Job 없이 단계만": `{"name":"a","workflow":"b","step":"c"}`,
+		"이름 중복":      `{"name":"a","workflow":"b"},{"name":"a","workflow":"c"}`,
+	} {
+		if _, err := Parse([]byte(`{"repositories":[{"name":"a/b","deploy":[` + rule + `]}]}`)); err == nil {
+			t.Errorf("%s: 오류가 나야 한다", name)
+		}
+	}
+}
+
+func TestProtectedNames(t *testing.T) {
+	c, err := Parse([]byte(`{"repositories":[{"name":"a/default"},{"name":"a/open","public":true},{"name":"a/mixed","public":true},{"name":"a/mixed","branch":"rel"},{"name":"a/Closed","public":true}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 명시하지 않았거나, 브랜치별 등록이 엇갈리거나, 마지막 조회에서 Private이었으면 보호한다.
+	got := c.ProtectedNames(map[string]bool{"a/closed": true})
+	want := []string{"a/default", "a/mixed", "a/Closed"}
+	if !slices.Equal(got, want) {
+		t.Errorf("got=%v, want %v", got, want)
+	}
+}
+
+func TestPrivateDetailsAreOffByDefault(t *testing.T) {
+	c, _ := Parse([]byte(minimal))
+	on, err := Parse([]byte(`{"repositories":[{"name":"a/b"}],"notify":{"private_details":true}}`))
+	if err != nil || c.PrivateDetails || !on.PrivateDetails {
+		t.Errorf("err=%v default=%v on=%v", err, c.PrivateDetails, on.PrivateDetails)
 	}
 }

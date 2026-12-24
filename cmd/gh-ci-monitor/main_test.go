@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	osexec "os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -131,7 +132,7 @@ func api(t *testing.T, conclusion string) string {
 			fmt.Fprint(w, `{"total_count":1,"workflows":[{"id":1,"state":"active"}]}`)
 		case "/repos/a/b/actions/runs":
 			fmt.Fprintf(w, `{"workflow_runs":[{"id":1,"name":"CI","run_number":3,"run_attempt":1,"workflow_id":1,"event":"push","status":"completed","conclusion":%q,"created_at":"2026-01-01T00:00:00Z","run_started_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:02:00Z"}]}`, conclusion)
-		case "/repos/a/b/actions/runs/1/jobs":
+		case "/repos/a/b/actions/runs/1/attempts/1/jobs":
 			fmt.Fprint(w, `{"jobs":[{"name":"test","conclusion":"failure","steps":[{"name":"go test","number":2,"conclusion":"failure"}]}]}`)
 		case "/repos/a/b/deployments":
 			fmt.Fprint(w, `[]`)
@@ -166,5 +167,61 @@ func TestCheckExitCodes(t *testing.T) {
 func TestUnknownCommand(t *testing.T) {
 	if code, _, e := exec(t, nil, "nope"); code != 2 || !strings.Contains(e, "사용법") {
 		t.Errorf("code=%d %s", code, e)
+	}
+}
+
+func TestGuardProtectsNamesUnlessMarkedPublic(t *testing.T) {
+	repo := t.TempDir()
+	if out, err := osexec.Command("git", "init", "-q", repo).CombinedOutput(); err != nil {
+		t.Skipf("git 없음: %v %s", err, out)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "a.md"), []byte("see octo/app"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stateDir := t.TempDir()
+	guard := func(public bool) int {
+		p := writeConfig(t, fmt.Sprintf(`{"state_dir":%q,"repositories":[{"name":"octo/app","public":%v}]}`, stateDir, public))
+		code, _, _ := exec(t, nil, "guard", "-dir", repo, "-config", p)
+		return code
+	}
+	state := func(private bool) {
+		body := fmt.Sprintf(`{"repos":{"octo/app":{"owner":"octo","name":"app","private":%v,"stale":true,"fetched_at":"2020-01-01T00:00:00Z"}}}`, private)
+		if err := os.WriteFile(filepath.Join(stateDir, "state.json"), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if guard(false) != 1 || guard(true) != 0 {
+		t.Error("public을 명시한 저장소만 제외해야 한다")
+	}
+	state(false) // 예전에 Public이었다는 기록은 근거가 되지 않는다
+	if guard(false) != 1 {
+		t.Error("과거의 Public 판정을 신뢰하면 안 된다")
+	}
+	state(true) // public으로 적었더라도 마지막 조회에서 Private이었다면 보호한다
+	if guard(true) != 1 {
+		t.Error("Private으로 확인된 저장소는 보호해야 한다")
+	}
+}
+
+func TestCheckReportsUnconfirmed(t *testing.T) {
+	var b strings.Builder
+	printSummary(&b, model.Snapshot{Repos: []model.RepoStatus{{
+		Owner: "a", Name: "b", Health: model.HealthUnconfirmed,
+		Workflows:   []model.WorkflowStatus{{Name: "Weekly", Health: model.HealthUnconfirmed}},
+		Deployments: []model.Deployment{{Environment: "workers", Source: model.DeployFromActions, State: "unconfirmed", Detail: "이유"}},
+	}}})
+	for _, want := range []string{"[미확인] a/b", "Weekly", "workers", "이유"} {
+		if !strings.Contains(b.String(), want) {
+			t.Errorf("%q 없음: %s", want, b.String())
+		}
+	}
+	if exitCode(model.Snapshot{Repos: []model.RepoStatus{{Health: model.HealthUnconfirmed}}}) != 2 {
+		t.Error("미확인은 성공 종료가 아니다")
+	}
+}
+
+func TestExposureWarning(t *testing.T) {
+	if exposureWarning("127.0.0.1:1") != "" || !strings.Contains(exposureWarning("0.0.0.0:1"), "HTTP") {
+		t.Error("외부에서 접근할 수 있는 주소에서만 암호화되지 않음을 알려야 한다")
 	}
 }

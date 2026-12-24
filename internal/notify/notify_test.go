@@ -104,3 +104,31 @@ func TestMessageKinds(t *testing.T) {
 		t.Error(s)
 	}
 }
+
+func TestRedactKeepsNothingIdentifying(t *testing.T) {
+	e := failure
+	e.ID, e.RepoKey, e.Private, e.SHA, e.Environment = "ci_failure:octo/app:1.1", "octo/app", true, "abc", "prod-kr"
+	r := Redact(e)
+	js, _ := json.Marshal(r)
+	for _, leak := range []string{"octo", "app", "fix", "kim", "github.com", "go test", "abc", "prod-kr", `"main"`} {
+		if strings.Contains(string(js), leak) || strings.Contains(Text(r), leak) {
+			t.Errorf("%q 노출: %s / %s", leak, js, Text(r))
+		}
+	}
+	if r.Kind != e.Kind || !r.OccurredAt.Equal(e.OccurredAt) || !strings.Contains(Text(r), "대시보드") {
+		t.Errorf("redacted=%+v", r)
+	}
+	other := e
+	other.ID = "ci_failure:octo/app:2.1"
+	if r.ID == "" || r.ID == Redact(other).ID || r.ID != Redact(e).ID {
+		t.Error("받는 쪽에서 중복을 구분할 수 있는 ID여야 한다")
+	}
+}
+
+func TestTruncatedJobsAreMentioned(t *testing.T) {
+	e := failure
+	e.Truncated = true
+	if !strings.Contains(Text(e), "일부만") {
+		t.Error(Text(e))
+	}
+}

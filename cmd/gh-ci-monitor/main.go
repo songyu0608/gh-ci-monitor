@@ -37,7 +37,7 @@ const usage = `사용법: gh-ci-monitor <명령> [옵션]
 개인용
   init     설정 파일 예시를 만듭니다
   serve    저장소를 주기적으로 조회하고 대시보드를 엽니다
-  check    한 번 조회해 결과를 출력합니다 (종료 코드: 0 정상, 1 CI 실패, 2 조회 실패)
+  check    한 번 조회해 결과를 출력합니다 (종료 코드: 0 정상, 1 CI 실패, 2 확인 실패)
   guard    공개할 git 저장소에 토큰이나 Private 저장소 이름이 섞였는지 검사합니다
 
 공개 데모 (설정과 토큰을 읽지 않습니다)
@@ -174,9 +174,11 @@ func (a app) personal(c config.Config, s config.Secrets, statePath string, chann
 		}
 		a.logger().Warn("GHCM_GITHUB_TOKEN이 없어 Public 저장소만 조회합니다", "조회 주기", c.PollInterval)
 	}
+	src := github.New(c.APIBaseURL, s.GitHubToken)
+	src.DeployRules = c.DeployRules
 	return monitor.New(monitor.Options{
-		Refs: c.Repos, Source: github.New(c.APIBaseURL, s.GitHubToken), Interval: c.PollInterval, Window: c.History,
-		Notifiers: channels, NotifyRecovery: c.NotifyRecovery, NotifyDeployFailure: c.NotifyDeployFailure,
+		Refs: c.Repos, Source: src, Interval: c.PollInterval, Window: c.History,
+		Notifiers: channels, NotifyRecovery: c.NotifyRecovery, NotifyDeployFailure: c.NotifyDeployFailure, PrivateDetails: c.PrivateDetails,
 		StatePath: statePath, Now: func() time.Time { return time.Now().UTC() }, Logger: a.logger(),
 	})
 }
@@ -198,6 +200,9 @@ func (a app) serve(args []string) (int, error) {
 	if !loopback && len(s.UIPassword.Reveal()) < minPassword {
 		return 2, fmt.Errorf("%s은 다른 컴퓨터에서도 접근할 수 있는 주소입니다. GHCM_UI_PASSWORD에 %d자 이상의 비밀번호를 지정하세요", c.Listen, minPassword)
 	}
+	if w := exposureWarning(c.Listen); w != "" {
+		a.logger().Warn(w)
+	}
 	channels := []notify.Notifier{}
 	for _, ch := range []struct {
 		url  secret.Value
@@ -216,6 +221,13 @@ func (a app) serve(args []string) (int, error) {
 		return 2, err
 	}
 	return a.listen(c.Listen, m, server.Options{LoopbackOnly: loopback, Password: s.UIPassword})
+}
+
+func exposureWarning(addr string) string {
+	if config.IsLoopback(addr) {
+		return ""
+	}
+	return addr + "은 다른 컴퓨터에서 접근할 수 있고 HTTP라 비밀번호와 내용이 암호화되지 않습니다. HTTPS 프록시나 VPN 뒤에서만 사용하세요"
 }
 
 // listen은 조회와 웹 서버를 함께 실행하고, 종료 신호를 받으면 둘 다 정리한다.
@@ -281,20 +293,25 @@ func (a app) check(args []string) (int, error) {
 	} else {
 		printSummary(a.stdout, snap)
 	}
+	return exitCode(snap), err
+}
+
+// exitCode는 확인하지 못한 저장소가 하나라도 있으면 2다. 모르는 상태를 성공으로 보고하지 않는다.
+func exitCode(snap model.Snapshot) int {
 	code := 0
 	for _, r := range snap.Repos {
 		switch r.Health {
-		case model.HealthError:
+		case model.HealthError, model.HealthUnconfirmed:
 			code = 2
 		case model.HealthFailing:
 			code = max(code, 1)
 		}
 	}
-	return code, err
+	return code
 }
 
 func printSummary(w io.Writer, snap model.Snapshot) {
-	label := map[model.Health]string{model.HealthPassing: "정상", model.HealthFailing: "실패", model.HealthUnknown: "기록 없음", model.HealthError: "조회 실패"}
+	label := map[model.Health]string{model.HealthPassing: "정상", model.HealthFailing: "실패", model.HealthUnknown: "기록 없음", model.HealthUnconfirmed: "미확인", model.HealthError: "조회 실패"}
 	for _, r := range snap.Repos {
 		fmt.Fprintf(w, "[%s] %s/%s", label[r.Health], r.Owner, r.Name)
 		if r.Branch != "" {
@@ -314,6 +331,9 @@ func printSummary(w io.Writer, snap model.Snapshot) {
 			fmt.Fprintf(w, "    %s\n", r.Error)
 		}
 		for _, wf := range r.Workflows {
+			if wf.Health == model.HealthUnconfirmed {
+				fmt.Fprintf(w, "    %s 최신 결과를 확인하지 못함\n", wf.Name)
+			}
 			if wf.Health != model.HealthFailing {
 				continue
 			}
@@ -327,7 +347,14 @@ func printSummary(w io.Writer, snap model.Snapshot) {
 			}
 		}
 		for _, d := range r.Deployments {
-			fmt.Fprintf(w, "    배포 %s: %s (%s)\n", d.Environment, d.State, d.Ref)
+			fmt.Fprintf(w, "    배포 %s: %s", d.Environment, d.State)
+			if d.SHA != "" {
+				fmt.Fprintf(w, " (%s %.7s)", d.Ref, d.SHA)
+			}
+			if d.Detail != "" {
+				fmt.Fprintf(w, " %s", d.Detail)
+			}
+			fmt.Fprintln(w)
 		}
 		if r.DeploymentsError != "" {
 			fmt.Fprintf(w, "    배포: %s\n", r.DeploymentsError)
@@ -355,16 +382,11 @@ func (a app) guard(args []string) (int, error) {
 		if err != nil {
 			return 2, err
 		}
-		public, err := monitor.PublicRepos(state)
+		private, err := monitor.PrivateRepos(state)
 		if err != nil {
 			return 2, err
 		}
-		// Public으로 확인되지 않은 저장소는 모두 Private으로 간주한다.
-		for _, r := range c.Repos {
-			if !public[(model.RepoRef{Owner: r.Owner, Name: r.Name}).Key()] {
-				names = append(names, r.FullName())
-			}
-		}
+		names = c.ProtectedNames(private)
 	}
 	found, err := guard.Scan(dir, names)
 	if err != nil {

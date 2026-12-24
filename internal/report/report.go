@@ -19,7 +19,7 @@ func Build(data model.RepoData, window int, now time.Time) model.RepoStatus {
 		Branch: data.Branch, Private: data.Private, URL: data.URL,
 		FetchedAt:        now,
 		Health:           model.HealthUnknown,
-		Workflows:        workflows(data.Runs, window),
+		Workflows:        workflows(data.Runs, data.Unconfirmed, window),
 		Runs:             append([]model.Run{}, data.Runs[:min(len(data.Runs), maxListedRuns)]...),
 		Deployments:      append([]model.Deployment{}, data.Deployments...),
 		DeploymentsError: data.DeploymentsError,
@@ -50,7 +50,7 @@ func LatestConclusive(runs []model.Run) map[int64]model.Run {
 	return latest
 }
 
-func workflows(runs []model.Run, window int) []model.WorkflowStatus {
+func workflows(runs []model.Run, unconfirmed []model.WorkflowRef, window int) []model.WorkflowStatus {
 	latest := LatestConclusive(runs)
 	byID := map[int64][]model.Run{}
 	order := []int64{}
@@ -73,7 +73,15 @@ func workflows(runs []model.Run, window int) []model.WorkflowStatus {
 				w.Health = model.HealthFailing
 			}
 		}
+		if slices.ContainsFunc(unconfirmed, func(u model.WorkflowRef) bool { return u.ID == id }) {
+			w.Health = model.HealthUnconfirmed
+		}
 		out = append(out, w)
+	}
+	for _, u := range unconfirmed {
+		if _, ok := byID[u.ID]; !ok {
+			out = append(out, model.WorkflowStatus{ID: u.ID, Name: u.Name, Health: model.HealthUnconfirmed})
+		}
 	}
 	slices.SortStableFunc(out, func(a, b model.WorkflowStatus) int { return healthRank(a.Health) - healthRank(b.Health) })
 	return out
@@ -83,10 +91,12 @@ func healthRank(h model.Health) int {
 	switch h {
 	case model.HealthFailing:
 		return 0
-	case model.HealthPassing:
+	case model.HealthUnconfirmed: // 일부를 확인하지 못했으면 나머지가 성공이어도 정상으로 보지 않는다
 		return 1
-	default:
+	case model.HealthPassing:
 		return 2
+	default:
+		return 3
 	}
 }
 

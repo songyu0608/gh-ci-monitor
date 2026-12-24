@@ -49,14 +49,16 @@ type deployment struct {
 	env, ref   string
 	start, end time.Duration // anchor 기준. end 이후 state가 된다
 	state      string
+	actions    bool // GitHub 배포 기록 없이 Actions 단계에서 배포하는 경우
 }
 
 type repo struct {
-	name      string
-	private   bool
-	err       string
-	workflows []workflow
-	deploys   []deployment // 오래된 순서
+	name        string
+	private     bool
+	err         string
+	workflows   []workflow
+	unconfirmed []model.WorkflowRef
+	deploys     []deployment // 오래된 순서
 }
 
 func at(ks ...int) func(int) bool { return func(k int) bool { return slices.Contains(ks, k) } }
@@ -71,9 +73,9 @@ var repos = []repo{
 				fail: failure{"eslint", "규칙 검사", 4, "failure"}, fails: at(-11)},
 		},
 		deploys: []deployment{
-			{"production", "v2.14.0", -29 * time.Hour, -29*time.Hour + 6*time.Minute, "success"},
-			{"staging", "main", -5 * time.Hour, -5*time.Hour + 4*time.Minute, "success"},
-			{"staging", "main", -124 * time.Minute, -121 * time.Minute, "failure"},
+			{env: "production", ref: "v2.14.0", start: -29 * time.Hour, end: -29*time.Hour + 6*time.Minute, state: "success"},
+			{env: "staging", ref: "main", start: -5 * time.Hour, end: -5*time.Hour + 4*time.Minute, state: "success"},
+			{env: "staging", ref: "main", start: -124 * time.Minute, end: -121 * time.Minute, state: "failure"},
 		},
 	},
 	{
@@ -83,8 +85,8 @@ var repos = []repo{
 				fail: failure{"unit", "go test ./...", 5, "failure"}, fails: at(-22)},
 		},
 		deploys: []deployment{
-			{"production", "v5.3.1", -44 * time.Minute, -39 * time.Minute, "success"},
-			{"staging", "main", -47 * time.Minute, -45 * time.Minute, "success"},
+			{env: "production", ref: "v5.3.1", start: -44 * time.Minute, end: -39 * time.Minute, state: "success"},
+			{env: "staging", ref: "main", start: -47 * time.Minute, end: -45 * time.Minute, state: "success"},
 		},
 	},
 	{
@@ -95,6 +97,8 @@ var repos = []repo{
 			{name: "Android build", offset: -14 * time.Minute, period: 170 * time.Minute, dur: 18 * time.Minute, number: 420, event: "push",
 				fail: failure{"gradle", "assembleRelease", 6, "failure"}, fails: at(-9, -17)},
 		},
+		// 빌드는 성공했지만 배포 단계는 건너뛴 경우
+		deploys: []deployment{{env: "store-upload", ref: "main", start: -184 * time.Minute, end: -166 * time.Minute, state: "skipped", actions: true}},
 	},
 	{
 		name: "notification-worker",
@@ -104,7 +108,10 @@ var repos = []repo{
 				fail:  failure{"integration", "메시지 큐 연결 확인", 5, "failure"},
 				fails: func(k int) bool { return k == -31 || k >= 0 && k%5 == 0 }},
 		},
-		deploys: []deployment{{"production", "main", -26 * time.Hour, -26*time.Hour + 3*time.Minute, "success"}},
+		deploys: []deployment{
+			{env: "production", ref: "main", start: -26 * time.Hour, end: -26*time.Hour + 3*time.Minute, state: "success"},
+			{env: "edge-worker", ref: "main", start: -264 * time.Second, end: -170 * time.Second, state: "success", actions: true},
+		},
 	},
 	{
 		name: "infra-terraform", private: true,
@@ -112,9 +119,10 @@ var repos = []repo{
 			{name: "Plan and apply", offset: -33 * time.Minute, period: 11 * time.Hour, dur: 12 * time.Minute, number: 233, event: "push",
 				fail: failure{"plan", "terraform validate", 3, "failure"}, fails: at(-3, -12)},
 		},
+		unconfirmed: []model.WorkflowRef{{ID: 599, Name: "Monthly drift check"}},
 		deploys: []deployment{
-			{"staging", "main", -20 * time.Minute, -11 * time.Minute, "success"},
-			{"production", "main", -6 * time.Minute, 9 * time.Minute, "success"},
+			{env: "staging", ref: "main", start: -20 * time.Minute, end: -11 * time.Minute, state: "success"},
+			{env: "production", ref: "main", start: -6 * time.Minute, end: 9 * time.Minute, state: "success"},
 		},
 	},
 	{
@@ -131,7 +139,7 @@ var repos = []repo{
 		workflows: []workflow{
 			{name: "Publish", offset: -11 * time.Hour, period: 31 * time.Hour, dur: 75 * time.Second, number: 96, event: "push", fails: at()},
 		},
-		deploys: []deployment{{"github-pages", "main", -11 * time.Hour, -11*time.Hour + time.Minute, "success"}},
+		deploys: []deployment{{env: "github-pages", ref: "main", start: -11 * time.Hour, end: -11*time.Hour + time.Minute, state: "success"}},
 	},
 	{name: "legacy-batch", private: true, err: "저장소를 찾을 수 없습니다. 이름과 토큰의 저장소 접근 범위를 확인하세요"},
 }
@@ -199,7 +207,7 @@ func (s *Source) Fetch(_ context.Context, ref model.RepoRef) (model.RepoData, er
 		return model.RepoData{}, errors.New(r.err)
 	}
 	now := s.Now()
-	data := model.RepoData{Ref: ref, Private: r.private, Branch: "main"}
+	data := model.RepoData{Ref: ref, Private: r.private, Branch: "main", Unconfirmed: r.unconfirmed}
 	for wi, w := range r.workflows {
 		data.Runs = append(data.Runs, s.runs(r.name, int64(i+1)*100+int64(wi), w, now)...)
 	}
@@ -261,7 +269,10 @@ func (s *Source) deployments(base int64, r repo, now time.Time) []model.Deployme
 			order = append(order, d.env)
 		}
 		h := hash(r.name+d.env, i)
-		dep := model.Deployment{ID: base + int64(i), Environment: d.env, State: "in_progress", Ref: d.ref, SHA: fmt.Sprintf("%08x", h), Creator: actors[h%uint32(len(actors))], CreatedAt: start, UpdatedAt: start}
+		dep := model.Deployment{ID: fmt.Sprint(base + int64(i)), Source: model.DeployFromGitHub, Environment: d.env, State: "in_progress", Ref: d.ref, SHA: fmt.Sprintf("%08x", h), Creator: actors[h%uint32(len(actors))], CreatedAt: start, UpdatedAt: start}
+		if d.actions {
+			dep.Source = model.DeployFromActions
+		}
 		if !now.Before(end) {
 			dep.State, dep.UpdatedAt = d.state, end
 		}

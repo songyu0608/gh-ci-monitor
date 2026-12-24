@@ -114,3 +114,25 @@ func TestRepoDurationIsSlowestWorkflowNotAMix(t *testing.T) {
 		t.Errorf("median=%v, want 540", got.MedianDurationSec)
 	}
 }
+
+func TestUnconfirmedWorkflowPreventsPassing(t *testing.T) {
+	data := model.RepoData{Runs: []model.Run{run(1, 1, 1, "success", 0)}, Unconfirmed: []model.WorkflowRef{{ID: 2, Name: "Weekly"}}}
+	got := Build(data, 50, t0)
+	if got.Health != model.HealthUnconfirmed {
+		t.Errorf("health=%s, want unconfirmed", got.Health)
+	}
+	if len(got.Workflows) != 2 || got.Workflows[0].Name != "Weekly" || got.Workflows[0].Health != model.HealthUnconfirmed {
+		t.Errorf("workflows=%+v", got.Workflows)
+	}
+	data.Runs = append(data.Runs, run(3, 3, 2, "failure", 0))
+	if got := Build(data, 50, t0); got.Health != model.HealthFailing {
+		t.Errorf("확인된 실패가 미확인보다 우선이다: %s", got.Health)
+	}
+}
+
+func TestUnconfirmedWorkflowWithOnlyActiveRunIsListedOnce(t *testing.T) {
+	got := Build(model.RepoData{Runs: []model.Run{run(1, 1, 1, "", 0)}, Unconfirmed: []model.WorkflowRef{{ID: 1, Name: "wf"}}}, 50, t0)
+	if len(got.Workflows) != 1 || got.Workflows[0].Health != model.HealthUnconfirmed || !got.Workflows[0].Running {
+		t.Errorf("workflows=%+v", got.Workflows)
+	}
+}

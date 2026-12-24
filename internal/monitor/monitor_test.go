@@ -255,3 +255,50 @@ func TestRunStopsOnCancel(t *testing.T) {
 		t.Fatal("종료되지 않음")
 	}
 }
+
+func TestPrivateEventsAreRedactedUnlessAllowed(t *testing.T) {
+	for _, allow := range []bool{false, true} {
+		s, r := newSource(appData(1, "success")), &recorder{name: "A"}
+		o := opts(s, "", r)
+		o.PrivateDetails = allow
+		m := mustNew(t, o)
+		m.Poll(context.Background())
+		s.data[app.Key()] = appData(2, "failure")
+		m.Poll(context.Background())
+		if len(r.got) != 1 || (r.got[0].Repo == "octo/app") != allow {
+			t.Errorf("allow=%v sent=%+v", allow, r.got)
+		}
+		if m.Snapshot().Events[0].Repo != "octo/app" {
+			t.Error("로컬 화면의 기록은 그대로여야 한다")
+		}
+	}
+}
+
+func TestPublicEventsKeepDetails(t *testing.T) {
+	ok, bad := appData(1, "success"), appData(2, "failure")
+	ok.Private, bad.Private = false, false
+	s, r := newSource(ok), &recorder{name: "A"}
+	m := mustNew(t, opts(s, "", r))
+	m.Poll(context.Background())
+	s.data[app.Key()] = bad
+	m.Poll(context.Background())
+	if len(r.got) != 1 || r.got[0].Repo != "octo/app" {
+		t.Errorf("sent=%+v", r.got)
+	}
+}
+
+func TestPrivateReposReadsLastKnownVisibility(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	s := newSource(appData(1, "success"))
+	m := mustNew(t, opts(s, path))
+	m.Poll(context.Background())
+	s.errs[app.Key()] = errors.New("x")
+	m.Poll(context.Background())
+	got, err := PrivateRepos(path)
+	if err != nil || !got["octo/app"] {
+		t.Errorf("got=%v err=%v", got, err)
+	}
+	if got, err := PrivateRepos(filepath.Join(t.TempDir(), "none")); err != nil || len(got) != 0 {
+		t.Errorf("got=%v err=%v", got, err)
+	}
+}

@@ -118,25 +118,51 @@ func TestEventsAreOldestFirst(t *testing.T) {
 	}
 }
 
-func deploy(id int64, state string) model.Deployment {
+func deploy(id string, state string) model.Deployment {
 	return model.Deployment{ID: id, Environment: "production", State: state, CreatedAt: t0.Add(-time.Minute), UpdatedAt: t0}
 }
 
 func TestDeploymentFailure(t *testing.T) {
 	with := func(d ...model.Deployment) model.RepoData { r := data(); r.Deployments = d; return r }
-	wantKinds(t, feed(t, with(deploy(1, "failure"))))
-	wantKinds(t, feed(t, with(deploy(1, "in_progress")), with(deploy(1, "failure"))), model.EventDeployFailure)
-	wantKinds(t, feed(t, with(deploy(1, "in_progress")), with(deploy(1, "error")), with(deploy(1, "error"))))
-	wantKinds(t, feed(t, with(deploy(1, "success")), with(deploy(2, "failure"))), model.EventDeployFailure)
+	wantKinds(t, feed(t, with(deploy("1", "failure"))))
+	wantKinds(t, feed(t, with(deploy("1", "in_progress")), with(deploy("1", "failure"))), model.EventDeployFailure)
+	wantKinds(t, feed(t, with(deploy("1", "in_progress")), with(deploy("1", "error")), with(deploy("1", "error"))))
+	wantKinds(t, feed(t, with(deploy("1", "success")), with(deploy("2", "failure"))), model.EventDeployFailure)
 }
 
 func TestDeploymentLookupErrorKeepsBaseline(t *testing.T) {
 	broken := data()
 	broken.DeploymentsError = "권한 없음"
 	failed := data()
-	failed.Deployments = []model.Deployment{deploy(1, "failure")}
+	failed.Deployments = []model.Deployment{deploy("1", "failure")}
 	// 처음부터 조회 실패였다면 이후 첫 성공 조회가 기준점이다.
 	wantKinds(t, feed(t, broken, failed))
 	// 일시 오류가 이미 알린 실패를 다시 알리게 해서는 안 된다.
 	wantKinds(t, feed(t, failed, broken, failed))
+}
+
+func TestRunLeavingAndReenteringWindowIsNotReportedAgain(t *testing.T) {
+	// 드문 워크플로는 창 밖으로 밀려난 뒤 개별 조회로 다시 나타날 수 있다.
+	ok, bad := run(1, 1, 50, "success"), run(2, 1, 40, "failure")
+	other := run(3, 1, 5, "success")
+	other.WorkflowID = 9
+	wantKinds(t, feed(t, data(ok), data(bad, ok), data(other)))
+	wantKinds(t, feed(t, data(ok), data(bad, ok), data(other), data(other, bad, ok)))
+}
+
+func TestActionsDeploymentFailure(t *testing.T) {
+	with := func(errMsg, state string) model.RepoData {
+		r := data()
+		r.DeploymentsError = errMsg
+		d := deploy("7.1:prod", state)
+		d.Source = model.DeployFromActions
+		r.Deployments = []model.Deployment{d}
+		return r
+	}
+	// GitHub 배포 기록을 조회할 권한이 없어도 Actions 배포 실패는 알려야 한다.
+	wantKinds(t, feed(t, with("권한 없음", "success"), with("권한 없음", "failure")), model.EventDeployFailure)
+	// 일시적으로 확인하지 못했다가 같은 실패가 다시 보여도 한 번만 알린다.
+	wantKinds(t, feed(t, with("", "success"), with("", "failure"), with("", "unconfirmed"), with("", "failure")))
+	// 건너뜀과 미확인은 실패가 아니다.
+	wantKinds(t, feed(t, with("", "success"), with("", "skipped"), with("", "unconfirmed")))
 }

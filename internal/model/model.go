@@ -14,7 +14,9 @@ const (
 	HealthPassing Health = "passing"
 	HealthFailing Health = "failing"
 	HealthUnknown Health = "unknown" // 판정할 완료 실행이 없음
-	HealthError   Health = "error"   // 조회 자체가 실패했고 이전 데이터도 없음
+	// HealthUnconfirmed는 판정에 필요한 실행을 다 확인하지 못했다는 뜻이다. 정상으로 취급하지 않는다.
+	HealthUnconfirmed Health = "unconfirmed"
+	HealthError       Health = "error" // 조회 자체가 실패했고 이전 데이터도 없음
 )
 
 // Outcome은 실행 하나를 집계 관점에서 분류한 값이다.
@@ -79,8 +81,10 @@ type Run struct {
 	StartedAt   time.Time `json:"started_at"`
 	CompletedAt time.Time `json:"completed_at,omitzero"`
 	// JobsLoaded가 false이면 실패 Job을 아직 조회하지 않았거나 조회에 실패한 것이다.
-	JobsLoaded bool  `json:"jobs_loaded"`
-	FailedJobs []Job `json:"failed_jobs,omitempty"`
+	JobsLoaded bool `json:"jobs_loaded"`
+	// JobsTruncated가 true이면 Job이 너무 많아 일부만 조회한 것이다.
+	JobsTruncated bool  `json:"jobs_truncated,omitempty"`
+	FailedJobs    []Job `json:"failed_jobs,omitempty"`
 }
 
 // Outcome은 GitHub의 status/conclusion 조합을 집계용 분류로 바꾼다.
@@ -112,8 +116,26 @@ func (r Run) Duration() time.Duration {
 	return r.CompletedAt.Sub(r.StartedAt)
 }
 
+// DeployRule은 GitHub 배포 기록을 남기지 않는 프로젝트에서 배포로 볼 Actions 실행을 지정한다.
+type DeployRule struct {
+	Name     string // 화면에 표시할 환경 이름
+	Workflow string // 워크플로 이름 또는 파일 이름
+	Job      string // 비어 있으면 워크플로 전체 결과를 쓴다
+	Step     string // 비어 있으면 Job 전체 결과를 쓴다
+	AnyRef   bool   // 모니터링 브랜치 외의 브랜치와 태그 실행도 본다
+}
+
+// 배포 상태를 확인한 방법
+const (
+	DeployFromGitHub  = "github"  // GitHub 배포 기록
+	DeployFromActions = "actions" // DeployRule로 지정한 Actions 실행
+)
+
+// Deployment의 State는 GitHub 배포 상태 값에 skipped, cancelled, unconfirmed를 더한 것이다.
 type Deployment struct {
-	ID          int64     `json:"id"`
+	ID          string    `json:"id"`
+	Source      string    `json:"source"`
+	Detail      string    `json:"detail,omitempty"` // 확인하지 못한 이유 등
 	Environment string    `json:"environment"`
 	State       string    `json:"state"`
 	Ref         string    `json:"ref"`
@@ -126,6 +148,12 @@ type Deployment struct {
 
 func (d Deployment) Failed() bool { return d.State == "failure" || d.State == "error" }
 
+// WorkflowRef는 워크플로 하나를 가리킨다.
+type WorkflowRef struct {
+	ID   int64
+	Name string
+}
+
 // RepoData는 Source가 저장소 하나에 대해 돌려주는 원본 데이터다. Runs는 최신순이다.
 type RepoData struct {
 	Ref              RepoRef
@@ -133,8 +161,9 @@ type RepoData struct {
 	Branch           string // 실제로 조회한 브랜치
 	URL              string
 	Runs             []Run
-	Deployments      []Deployment // 환경별 최신 1건
-	DeploymentsError string       // 비어 있지 않으면 배포 정보만 조회 실패
+	Unconfirmed      []WorkflowRef // 활성이지만 최신 결과를 확인하지 못한 워크플로
+	Deployments      []Deployment  // 환경별 최신 1건
+	DeploymentsError string        // 비어 있지 않으면 GitHub 배포 기록 조회 실패
 }
 
 type RateLimit struct {
@@ -205,6 +234,7 @@ type Event struct {
 	Actor       string    `json:"actor,omitempty"`
 	URL         string    `json:"url,omitempty"`
 	FailedJobs  []Job     `json:"failed_jobs,omitempty"`
+	Truncated   bool      `json:"jobs_truncated,omitempty"`
 	OccurredAt  time.Time `json:"occurred_at"`
 }
 

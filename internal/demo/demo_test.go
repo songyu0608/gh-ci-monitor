@@ -47,12 +47,16 @@ func TestDemoCoversEveryState(t *testing.T) {
 	s.Freeze(anchor)
 	seen := map[model.Health]bool{}
 	running, deploying, deployFailed := false, false, false
+	fromActions := map[string]bool{}
 	for _, r := range statuses(t, s) {
 		seen[r.Health] = true
 		running = running || r.Running
 		for _, d := range r.Deployments {
 			deploying = deploying || d.State == "in_progress"
 			deployFailed = deployFailed || d.Failed()
+			if d.Source == model.DeployFromActions {
+				fromActions[d.State] = true
+			}
 		}
 		for _, w := range r.Workflows {
 			if w.Health == model.HealthFailing && (len(w.Latest.FailedJobs) == 0 || len(w.Latest.FailedJobs[0].FailedSteps) == 0) {
@@ -60,7 +64,7 @@ func TestDemoCoversEveryState(t *testing.T) {
 			}
 		}
 	}
-	if !seen[model.HealthPassing] || !seen[model.HealthFailing] || !seen[model.HealthError] || !running || !deploying || !deployFailed {
+	if !seen[model.HealthPassing] || !seen[model.HealthFailing] || !seen[model.HealthError] || !seen[model.HealthUnconfirmed] || !fromActions["success"] || !fromActions["skipped"] || !running || !deploying || !deployFailed {
 		t.Errorf("seen=%v running=%v deploying=%v deployFailed=%v", seen, running, deploying, deployFailed)
 	}
 }

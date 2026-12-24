@@ -5,6 +5,7 @@ package notify
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -84,6 +85,15 @@ func (h hook) Send(ctx context.Context, e model.Event) error {
 	return nil
 }
 
+// Redact는 Private 저장소를 짐작할 수 있는 내용을 모두 지우고 종류와 시각만 남긴다.
+func Redact(e model.Event) model.Event {
+	return model.Event{
+		ID: fmt.Sprintf("%x", sha256.Sum256([]byte(e.ID)))[:16], Kind: e.Kind, Repo: redactedRepo, Private: true, OccurredAt: e.OccurredAt,
+	}
+}
+
+const redactedRepo = "Private 저장소 (자세한 내용은 대시보드에서 확인)"
+
 // Text는 채널 공통 메시지를 만든다. 채널별 이스케이프는 호출하는 쪽에서 한다.
 func Text(e model.Event) string {
 	var b strings.Builder
@@ -115,6 +125,9 @@ func Text(e model.Event) string {
 		for _, s := range j.FailedSteps {
 			fmt.Fprintf(&b, " > %s", s.Name)
 		}
+	}
+	if e.Truncated {
+		b.WriteString("\nJob이 많아 일부만 조회했습니다")
 	}
 	if e.URL != "" {
 		fmt.Fprintf(&b, "\n%s", e.URL)

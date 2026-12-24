@@ -49,6 +49,9 @@ type Config struct {
 	APIBaseURL          string
 	StateDir            string
 	Repos               []model.RepoRef
+	DeployRules         map[string][]model.DeployRule // 키는 RepoRef.Key()
+	PrivateDetails      bool                          // Private 저장소 알림에 이름과 내용을 포함할지
+	public              map[string]bool               // 모든 등록 건에 public을 명시한 저장소
 	NotifyRecovery      bool
 	NotifyDeployFailure bool
 }
@@ -62,10 +65,19 @@ type file struct {
 	Repositories []struct {
 		Name   string `json:"name"`
 		Branch string `json:"branch"`
+		Public bool   `json:"public"`
+		Deploy []struct {
+			Name     string `json:"name"`
+			Workflow string `json:"workflow"`
+			Job      string `json:"job"`
+			Step     string `json:"step"`
+			AnyRef   bool   `json:"any_ref"`
+		} `json:"deploy"`
 	} `json:"repositories"`
 	Notify struct {
-		Recovery      *bool `json:"recovery"`
-		DeployFailure *bool `json:"deploy_failure"`
+		Recovery       *bool `json:"recovery"`
+		DeployFailure  *bool `json:"deploy_failure"`
+		PrivateDetails bool  `json:"private_details"`
 	} `json:"notify"`
 }
 
@@ -89,6 +101,7 @@ func Parse(b []byte) (Config, error) {
 	c := Config{
 		Listen: or(f.Listen, "127.0.0.1:8080"), PollInterval: time.Minute, History: 50,
 		APIBaseURL: strings.TrimRight(or(f.APIBaseURL, "https://api.github.com"), "/"), StateDir: f.StateDir,
+		DeployRules: map[string][]model.DeployRule{}, PrivateDetails: f.Notify.PrivateDetails, public: map[string]bool{},
 		NotifyRecovery:      f.Notify.Recovery == nil || *f.Notify.Recovery,
 		NotifyDeployFailure: f.Notify.DeployFailure == nil || *f.Notify.DeployFailure,
 	}
@@ -127,8 +140,43 @@ func Parse(b []byte) (Config, error) {
 		}
 		seen[ref.Key()] = true
 		c.Repos = append(c.Repos, ref)
+
+		// 같은 저장소를 브랜치별로 등록했는데 표시가 엇갈리면 공개로 보지 않는다.
+		full := model.RepoRef{Owner: ref.Owner, Name: ref.Name}.Key()
+		before, registered := c.public[full]
+		c.public[full] = r.Public && (before || !registered)
+
+		names := map[string]bool{}
+		for j, d := range r.Deploy {
+			at := fmt.Sprintf("repositories[%d].deploy[%d]", i, j)
+			switch {
+			case d.Name == "" || d.Workflow == "":
+				return Config{}, fmt.Errorf("%s에는 name과 workflow가 필요합니다", at)
+			case d.Step != "" && d.Job == "":
+				return Config{}, fmt.Errorf("%s.step을 쓰려면 job도 지정하세요", at)
+			case names[d.Name]:
+				return Config{}, fmt.Errorf("%s.name이 중복입니다: %q", at, d.Name)
+			}
+			names[d.Name] = true
+			c.DeployRules[ref.Key()] = append(c.DeployRules[ref.Key()], model.DeployRule{Name: d.Name, Workflow: d.Workflow, Job: d.Job, Step: d.Step, AnyRef: d.AnyRef})
+		}
 	}
 	return c, nil
+}
+
+// ProtectedNames는 공개 파일에 나오면 안 되는 저장소 이름이다.
+// 설정에 public을 명시한 저장소만 제외한다. 명시했더라도 마지막 조회에서 Private이었다면 보호한다.
+func (c Config) ProtectedNames(lastKnownPrivate map[string]bool) []string {
+	out := []string{}
+	seen := map[string]bool{}
+	for _, r := range c.Repos {
+		full := model.RepoRef{Owner: r.Owner, Name: r.Name}.Key()
+		if !seen[full] && (!c.public[full] || lastKnownPrivate[full]) {
+			out = append(out, r.FullName())
+		}
+		seen[full] = true
+	}
+	return out
 }
 
 func Load(path string) (Config, error) {

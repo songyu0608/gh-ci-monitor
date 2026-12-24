@@ -6,21 +6,24 @@ const SVG = "http://www.w3.org/2000/svg";
 const LIVE_POLL_MS = 15000;
 const DEMO_POLL_MS = 5000;
 
-const HEALTH = { failing: "실패", passing: "정상", unknown: "판정할 실행 없음", error: "조회 실패" };
+const HEALTH = { failing: "실패", passing: "정상", unknown: "실행 기록 없음", unconfirmed: "미확인", error: "조회 실패" };
 const CONCLUSION = {
   success: "성공", failure: "실패", timed_out: "시간 초과", startup_failure: "시작 실패", cancelled: "취소",
   skipped: "건너뜀", neutral: "중립", action_required: "승인 필요", stale: "만료",
 };
-const DEPLOY = { success: "성공", failure: "실패", error: "오류", in_progress: "진행 중", queued: "대기", pending: "대기", inactive: "비활성" };
+const DEPLOY = { success: "성공", failure: "실패", error: "오류", in_progress: "진행 중", queued: "대기", pending: "대기", inactive: "비활성", skipped: "건너뜀", cancelled: "취소", unconfirmed: "미확인" };
 const FILTERS = [
   ["all", "전체", () => true],
-  ["failing", "문제 있음", (r) => r.health === "failing" || Boolean(r.error)],
+  ["failing", "문제 있음", (r) => r.health === "failing" || !confirmed(r)],
   ["running", "실행 중", (r) => r.running],
 ];
 const ICONS = {
   failing: "M4 4l8 8M12 4l-8 8", error: "M8 3v6M8 12v1", passing: "M3 8.5l3.5 3.5L13 4.5",
-  active: "M13 8a5 5 0 1 1-2.2-4.1", unknown: "M4 8h8", chev: "M3 5.5l5 5 5-5",
+  unconfirmed: "M5.8 6a2.3 2.3 0 1 1 3.4 2C8.3 8.6 8 9 8 9.8M8 12.6v.1", active: "M13 8a5 5 0 1 1-2.2-4.1", unknown: "M4 8h8", chev: "M3 5.5l5 5 5-5",
 };
+
+// confirmed는 지금 상태를 믿을 수 있는지 판단한다. 조회가 끊긴 이전 데이터나 미확인 워크플로가 있으면 정상으로 취급하지 않는다.
+const confirmed = (r) => !r.stale && !r.error && r.health !== "unconfirmed" && Boolean(r.fetched_at);
 
 let snap = null;
 let receivedAt = 0;
@@ -89,21 +92,23 @@ const percent = (rate) => (rate === null ? "–" : `${rate === 1 ? 100 : Math.mi
 
 function causes(run) {
   if (!run.jobs_loaded) return ["실패한 Job을 조회하지 못했습니다"];
-  if (!run.failed_jobs) return ["실패한 Job이 없습니다. 워크플로 파일 오류일 수 있습니다"];
-  return run.failed_jobs.map((j) => [j.name, ...j.failed_steps.map((s) => s.name)].join(" > "));
+  const jobs = (run.failed_jobs || []).map((j) => [j.name, ...j.failed_steps.map((s) => s.name)].join(" > "));
+  if (run.jobs_truncated) return [...jobs, "Job이 많아 일부만 조회했습니다"];
+  return jobs.length ? jobs : ["실패한 Job이 없습니다. 워크플로 파일 오류일 수 있습니다"];
 }
 
 function renderHeadline() {
   const repos = snap.repos;
   const failing = repos.filter((r) => r.health === "failing");
-  const broken = repos.filter((r) => r.health === "error");
-  const pending = repos.filter((r) => r.health === "unknown" && !r.fetched_at);
+  const doubtful = repos.filter((r) => r.health !== "failing" && !confirmed(r));
+  const pending = repos.filter((r) => !r.error && (r.stale || !r.fetched_at));
   let text;
   if (repos.length && pending.length === repos.length) text = "첫 조회를 기다리는 중입니다";
   else if (failing.length) text = `저장소 ${repos.length}개 중 ${failing.length}개에서 CI가 실패하고 있습니다`;
-  else if (broken.length) text = `조회된 저장소는 정상이고, ${broken.length}개는 조회하지 못했습니다`;
+  else if (doubtful.length) text = `저장소 ${repos.length}개 중 ${doubtful.length}개의 현재 상태를 확인하지 못했습니다`;
   else text = `저장소 ${repos.length}개에 실패한 CI가 없습니다`;
   $("headline").textContent = text;
+  $("doubt").textContent = failing.length && doubtful.length ? `다른 ${doubtful.length}개는 현재 상태를 확인하지 못했습니다: ${doubtful.map((r) => r.name).join(", ")}` : doubtful.length && pending.length !== repos.length ? doubtful.map((r) => r.name).join(", ") : "";
   document.title = failing.length ? `(${failing.length}) 실패 - gh-ci-monitor` : "gh-ci-monitor";
 
   const items = [];
@@ -167,20 +172,23 @@ function showTip(e, run) {
 const hideTip = () => { $("tip").hidden = true; };
 
 function deployState(d) {
-  const kind = { success: "passing", failure: "failing", error: "failing", in_progress: "active" }[d.state] || "unknown";
+  const kind = { success: "passing", failure: "failing", error: "failing", in_progress: "active", unconfirmed: "unconfirmed" }[d.state] || "unknown";
   return state(kind, DEPLOY[d.state] || d.state);
 }
+
+// 이전 데이터의 "정상"은 지금도 정상이라는 뜻이 아니므로 초록색으로 표시하지 않는다.
+const repoState = (r) => (r.stale && r.health === "passing" ? state("unconfirmed", "미확인 (이전: 정상)") : state(r.health, HEALTH[r.health]));
 
 function repoRow(r) {
   const isOpen = open.has(r.key);
   const deploys = r.deployments.length
     ? el("span", { class: "deploys" }, r.deployments.slice(0, 3).map((d) => el("span", { class: "deploy" }, el("span", { class: "env" }, d.environment), deployState(d))))
-    : el("span", { class: "none" }, r.deployments_error ? "배포 조회 실패" : r.fetched_at ? "배포 기록 없음" : "");
+    : el("span", { class: "none" }, r.deployments_error ? "배포 기록 조회 실패" : r.fetched_at ? "GitHub 배포 기록 없음" : "");
   return el("article", { class: "repo" },
     el("button", { type: "button", class: "row", id: `row-${r.key}`, "aria-expanded": String(isOpen), onclick: () => { if (!open.delete(r.key)) open.add(r.key); render(); } },
       el("span", { class: "who" },
         el("span", { class: "name" }, el("span", { class: "owner" }, `${r.owner}/`), r.name),
-        el("span", { class: "meta" }, state(r.health, HEALTH[r.health]), r.running && state("active", "실행 중"), r.branch && el("span", {}, r.branch), r.private && el("span", { class: "tag" }, "Private"), r.stale && el("span", { class: "tag" }, "이전 데이터"))),
+        el("span", { class: "meta" }, repoState(r), r.running && state("active", "실행 중"), r.branch && el("span", {}, r.branch), r.private && el("span", { class: "tag" }, "Private"), r.stale && el("span", { class: "tag" }, "이전 데이터"))),
       strip(r),
       el("span", {}, el("span", { class: "figure" }, percent(r.success_rate)), el("small", {}, "성공률")),
       el("span", {}, el("span", { class: "figure" }, r.median_duration_sec === null ? "–" : roughly(r.median_duration_sec)), el("small", {}, "실행시간 (최장)")),
@@ -199,7 +207,7 @@ function detail(r) {
       head("이름", "상태", ["성공률"], ["집계 실행"], ["실행시간 중앙값"]),
       el("tbody", {}, r.workflows.map((w) => el("tr", {},
         el("td", {}, w.name),
-        el("td", { class: "nowrap" }, state(w.health, HEALTH[w.health]), w.running && " ", w.running && state("active", "실행 중")),
+        el("td", { class: "nowrap" }, state(w.health, w.health === "unknown" ? "판정할 실행 없음" : HEALTH[w.health]), w.running && " ", w.running && state("active", "실행 중")),
         el("td", { class: "num" }, percent(w.success_rate)),
         el("td", { class: "num" }, `${w.succeeded}/${w.conclusive}`),
         el("td", { class: "num" }, w.median_duration_sec === null ? "–" : duration(w.median_duration_sec)))))))));
@@ -218,19 +226,22 @@ function detail(r) {
       }))))));
   }
   if (r.deployments_error) parts.push(el("p", { class: "problem" }, r.deployments_error));
+  if (r.fetched_at && !r.deployments.length && !r.deployments_error) {
+    parts.push(el("p", { class: "none" }, "GitHub 배포 기록이 없어 배포 여부를 알 수 없습니다. CI 성공은 배포 성공을 뜻하지 않습니다. Actions 단계에서 직접 배포한다면 설정의 deploy에 그 단계를 지정하세요"));
+  }
   if (r.deployments.length) {
     parts.push(el("section", {}, el("h3", {}, "배포"), el("div", { class: "scroll" }, el("table", {},
-      head("환경", "상태", "버전", "실행한 사람", ["갱신"]),
+      head("환경", "상태", "버전", "확인 방법", "실행한 사람", ["갱신"]),
       el("tbody", {}, r.deployments.map((d) => el("tr", {},
-        el("td", {}, link(d.url, d.environment)), el("td", { class: "nowrap" }, deployState(d)),
-        el("td", {}, `${d.ref} (${d.sha.slice(0, 7)})`), el("td", {}, d.creator || "–"), el("td", { class: "num" }, ago(d.updated_at)))))))));
+        el("td", {}, link(d.url, d.environment)), el("td", {}, deployState(d), d.detail && el("div", { class: "meta" }, d.detail)),
+        el("td", {}, d.sha ? `${d.ref} (${d.sha.slice(0, 7)})` : "–"), el("td", {}, d.source === "actions" ? "Actions 실행" : "GitHub 배포 기록"), el("td", {}, d.creator || "–"), el("td", { class: "num" }, d.sha ? ago(d.updated_at) : "–"))))))));
   }
   if (r.url) parts.push(el("p", {}, link(r.url, "GitHub에서 저장소 열기")));
   if (!parts.length) parts.push(el("p", { class: "none" }, "아직 조회한 데이터가 없습니다"));
   return el("div", { class: "detail" }, parts);
 }
 
-const severity = (r) => ({ failing: 0, error: 1, passing: 2, unknown: 3 })[r.health] * 2 + (r.running ? 0 : 1);
+const severity = (r) => ({ failing: 0, error: 1, unconfirmed: 2, passing: r.stale ? 2 : 3, unknown: 4 })[r.health] * 2 + (r.running ? 0 : 1);
 
 function renderBoard() {
   $("filters").replaceChildren(...FILTERS.map(([id, label, test]) => el("button", { type: "button", id: `f-${id}`, "aria-pressed": String(filter === id), onclick: () => { filter = id; render(); } }, `${label} ${snap.repos.filter(test).length}`)));

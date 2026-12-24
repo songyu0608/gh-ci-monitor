@@ -38,6 +38,7 @@ type Options struct {
 	Notifiers           []notify.Notifier
 	NotifyRecovery      bool
 	NotifyDeployFailure bool
+	PrivateDetails      bool   // Private 저장소 알림에 이름과 내용을 포함한다
 	StatePath           string // 비어 있으면 파일에 저장하지 않는다
 	Demo                bool
 	Now                 func() time.Time
@@ -249,7 +250,11 @@ func (m *Monitor) deliver(ctx context.Context, now time.Time) bool {
 			left = append(left, d)
 			continue
 		}
-		if err := n.Send(ctx, d.Event); err != nil {
+		e := d.Event
+		if e.Private && !m.opt.PrivateDetails {
+			e = notify.Redact(e)
+		}
+		if err := n.Send(ctx, e); err != nil {
 			errs[d.Channel] = err.Error()
 			left = append(left, d)
 			m.opt.Logger.Warn("알림 전송 실패, 다음 조회 때 재시도", "채널", d.Channel, "원인", err)

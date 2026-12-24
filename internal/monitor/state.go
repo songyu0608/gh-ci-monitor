@@ -11,7 +11,7 @@ import (
 	"github.com/songyu0608/gh-ci-monitor/internal/model"
 )
 
-const stateVersion = 1
+const stateVersion = 2
 
 // persisted는 재시작 후에도 유지할 내용이다. Private 저장소 이름과 커밋 제목이 들어 있으므로
 // 저장소 밖에 0600 권한으로 저장한다.
@@ -73,8 +73,9 @@ func saveState(path string, st persisted) error {
 	return os.Rename(tmp.Name(), path)
 }
 
-// PublicRepos는 상태 파일에서 Public으로 확인된 저장소 이름을 읽는다. guard 명령이 사용한다.
-func PublicRepos(path string) (map[string]bool, error) {
+// PrivateRepos는 마지막 조회에서 Private이었던 저장소를 돌려준다. guard 명령이 사용한다.
+// 공개 여부는 언제든 바뀔 수 있으므로 "Public이었다"는 기록은 제공하지 않는다.
+func PrivateRepos(path string) (map[string]bool, error) {
 	out := map[string]bool{}
 	b, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -83,12 +84,14 @@ func PublicRepos(path string) (map[string]bool, error) {
 	if err != nil {
 		return nil, err
 	}
-	var st persisted
+	var st struct {
+		Repos map[string]model.RepoStatus `json:"repos"`
+	}
 	if err := json.Unmarshal(b, &st); err != nil {
 		return nil, err
 	}
 	for _, r := range st.Repos {
-		if !r.Private && !r.FetchedAt.IsZero() {
+		if r.Private {
 			out[model.RepoRef{Owner: r.Owner, Name: r.Name}.Key()] = true
 		}
 	}

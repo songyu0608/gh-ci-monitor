@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,21 +21,26 @@ import (
 )
 
 const (
-	recentFailures  = 10 // 실패 Job까지 조회할 최근 실패 실행 수
-	maxEnvironments = 8
-	maxJobPages     = 5
-	maxBody         = 20 << 20
-	cacheTTL        = time.Hour
+	recentFailures   = 10 // 실패 Job까지 조회할 최근 실패 실행 수
+	maxEnvironments  = 8
+	maxJobPages      = 5
+	maxWorkflowPages = 5
+	workflowRuns     = 30 // 조회 창에 없는 워크플로를 따로 확인할 때 볼 실행 수
+	maxBody          = 20 << 20
+	cacheTTL         = time.Hour
 )
 
 type Client struct {
+	// DeployRules는 저장소 키별 배포 확인 규칙이다. 첫 조회 전에 설정한다.
+	DeployRules map[string][]model.DeployRule
+
 	base  string
 	token secret.Value
 	http  *http.Client
 
 	mu    sync.Mutex
-	cache map[string]cached                 // 요청 경로 → ETag 응답
-	jobs  map[string]map[string][]model.Job // 저장소 키 → 실행 키 → 실패 Job
+	cache map[string]cached             // 요청 경로 → ETag 응답
+	jobs  map[string]map[string]jobList // 저장소 키 → 실행 키 → Job
 	rate  *model.RateLimit
 }
 
@@ -45,7 +51,7 @@ type cached struct {
 }
 
 func New(base string, token secret.Value) *Client {
-	c := &Client{base: base, token: token, cache: map[string]cached{}, jobs: map[string]map[string][]model.Job{}}
+	c := &Client{base: base, token: token, cache: map[string]cached{}, jobs: map[string]map[string]jobList{}}
 	c.http = &http.Client{
 		Timeout: 20 * time.Second,
 		// 저장소 이름 변경에 따른 같은 호스트의 이동만 따라간다.
@@ -229,25 +235,32 @@ func (c *Client) Fetch(ctx context.Context, ref model.RepoRef) (model.RepoData, 
 	}
 
 	active, err := c.activeWorkflows(ctx, root)
+	if err != nil && fatal(ctx, err) {
+		return model.RepoData{}, err
+	}
+	known := err == nil
+	src := runSource{root: root, repo: info.FullName}
+	list, err := c.listRuns(ctx, src, "/actions/runs", data.Branch, 100)
 	if err != nil {
 		return model.RepoData{}, err
 	}
-	var list struct {
-		Runs []apiRun `json:"workflow_runs"`
-	}
-	q := url.Values{"branch": {data.Branch}, "per_page": {"100"}, "exclude_pull_requests": {"true"}}
-	if err := c.get(ctx, root+"/actions/runs?"+q.Encode(), &list); err != nil {
-		return model.RepoData{}, err
-	}
-	for _, r := range list.Runs {
-		// branch 필터는 이름만 비교하므로 포크의 같은 이름 브랜치에서 온 PR도 섞여 나온다.
-		fromFork := r.HeadRepo != nil && !strings.EqualFold(r.HeadRepo.FullName, info.FullName)
-		if strings.HasPrefix(r.Event, "pull_request") || fromFork || active != nil && !active[r.WorkflowID] {
-			continue
+	for _, r := range list.runs {
+		// 삭제되거나 비활성화된 워크플로의 마지막 실패가 영원히 "실패"로 남지 않게 한다.
+		if !known || slices.ContainsFunc(active, func(w workflow) bool { return w.ID == r.WorkflowID }) {
+			data.Runs = append(data.Runs, r)
 		}
-		data.Runs = append(data.Runs, toRun(r))
 	}
-	if err := c.loadFailedJobs(ctx, root, ref.Key(), data.Runs); err != nil {
+	if !list.complete {
+		if err := c.fillMissing(ctx, src, active, known, &data); err != nil {
+			return model.RepoData{}, err
+		}
+	}
+
+	c.mu.Lock()
+	prev := c.jobs[ref.Key()]
+	c.mu.Unlock()
+	jobs := &jobStore{client: c, root: root, prev: prev, keep: map[string]jobList{}}
+	if err := jobs.loadFailures(ctx, data.Runs); err != nil {
 		return model.RepoData{}, err
 	}
 
@@ -258,7 +271,80 @@ func (c *Client) Fetch(ctx context.Context, ref model.RepoRef) (model.RepoData, 
 		}
 		data.Deployments, data.DeploymentsError = nil, deploymentsMessage(err)
 	}
+	for _, rule := range c.DeployRules[ref.Key()] {
+		d, err := c.checkDeploy(ctx, src, rule, active, known, data, jobs)
+		if err != nil {
+			return model.RepoData{}, err
+		}
+		data.Deployments = append(data.Deployments, d)
+	}
+
+	c.mu.Lock()
+	c.jobs[ref.Key()] = jobs.keep
+	c.mu.Unlock()
 	return data, nil
+}
+
+// runSource는 실행 목록을 조회할 저장소다.
+type runSource struct{ root, repo string }
+
+type runList struct {
+	runs     []model.Run
+	complete bool // 조건에 맞는 실행을 빠짐없이 받았는지
+}
+
+// listRuns는 path의 실행을 최신순으로 조회한다. branch가 비어 있으면 모든 브랜치와 태그를 본다.
+func (c *Client) listRuns(ctx context.Context, src runSource, path, branch string, limit int) (runList, error) {
+	var resp struct {
+		Total int      `json:"total_count"`
+		Runs  []apiRun `json:"workflow_runs"`
+	}
+	q := url.Values{"per_page": {strconv.Itoa(limit)}, "exclude_pull_requests": {"true"}}
+	if branch != "" {
+		q.Set("branch", branch)
+	}
+	if err := c.get(ctx, src.root+path+"?"+q.Encode(), &resp); err != nil {
+		return runList{}, err
+	}
+	out := runList{complete: resp.Total <= len(resp.Runs)}
+	for _, r := range resp.Runs {
+		// branch 필터는 이름만 비교하므로 포크의 같은 이름 브랜치에서 온 PR도 섞여 나온다.
+		fromFork := r.HeadRepo != nil && !strings.EqualFold(r.HeadRepo.FullName, src.repo)
+		if !strings.HasPrefix(r.Event, "pull_request") && !fromFork {
+			out.runs = append(out.runs, toRun(r))
+		}
+	}
+	return out, nil
+}
+
+// fillMissing은 자주 도는 워크플로에 밀려 최근 실행 목록에 나타나지 않은 워크플로를 하나씩 조회한다.
+// 그래도 결과를 알 수 없으면 Unconfirmed에 남겨 저장소가 정상으로 보이지 않게 한다.
+func (c *Client) fillMissing(ctx context.Context, src runSource, active []workflow, known bool, data *model.RepoData) error {
+	if !known {
+		data.Unconfirmed = append(data.Unconfirmed, model.WorkflowRef{Name: "워크플로 목록 조회 실패"})
+		return nil
+	}
+	latest := report.LatestConclusive(data.Runs)
+	for _, w := range active {
+		if _, ok := latest[w.ID]; ok {
+			continue
+		}
+		list, err := c.listRuns(ctx, src, fmt.Sprintf("/actions/workflows/%d/runs", w.ID), data.Branch, workflowRuns)
+		if err != nil && fatal(ctx, err) {
+			return err
+		}
+		for _, r := range list.runs {
+			if !slices.ContainsFunc(data.Runs, func(x model.Run) bool { return x.ID == r.ID }) {
+				data.Runs = append(data.Runs, r)
+			}
+		}
+		// 모든 실행을 봤는데 완료된 것이 없다면 이 브랜치에서 판정할 대상이 아니다.
+		if err != nil || !list.complete && !slices.ContainsFunc(list.runs, model.Run.Conclusive) {
+			data.Unconfirmed = append(data.Unconfirmed, model.WorkflowRef{ID: w.ID, Name: w.Name})
+		}
+	}
+	slices.SortStableFunc(data.Runs, func(a, b model.Run) int { return b.CreatedAt.Compare(a.CreatedAt) })
+	return nil
 }
 
 // fatal은 부분 실패로 넘기지 말고 조회 전체를 멈춰야 하는 오류인지 판단한다.
@@ -274,31 +360,36 @@ func deploymentsMessage(err error) string {
 	return err.Error()
 }
 
-// activeWorkflows는 활성 워크플로 ID를 돌려준다.
-// 삭제되거나 비활성화된 워크플로의 마지막 실패가 영원히 "실패"로 남는 것을 막는 데 쓴다.
-// 목록이 불완전하면 nil을 돌려주고 거르지 않는다.
-func (c *Client) activeWorkflows(ctx context.Context, root string) (map[int64]bool, error) {
-	var list struct {
-		Total     int `json:"total_count"`
-		Workflows []struct {
-			ID    int64  `json:"id"`
-			State string `json:"state"`
-		} `json:"workflows"`
-	}
-	if err := c.get(ctx, root+"/actions/workflows?per_page=100", &list); err != nil {
-		if fatal(ctx, err) {
+type workflow struct {
+	ID    int64  `json:"id"`
+	Name  string `json:"name"`
+	Path  string `json:"path"`
+	State string `json:"state"`
+}
+
+var errTooManyWorkflows = errors.New("워크플로가 너무 많습니다")
+
+// activeWorkflows는 활성 워크플로를 모두 돌려준다. 빠짐없이 확인하지 못하면 오류다.
+func (c *Client) activeWorkflows(ctx context.Context, root string) ([]workflow, error) {
+	out := []workflow{}
+	for page := 1; page <= maxWorkflowPages; page++ {
+		var list struct {
+			Total     int        `json:"total_count"`
+			Workflows []workflow `json:"workflows"`
+		}
+		if err := c.get(ctx, fmt.Sprintf("%s/actions/workflows?per_page=100&page=%d", root, page), &list); err != nil {
 			return nil, err
 		}
-		return nil, nil
+		for _, w := range list.Workflows {
+			if w.State == "active" {
+				out = append(out, w)
+			}
+		}
+		if len(list.Workflows) < 100 || page*100 >= list.Total {
+			return out, nil
+		}
 	}
-	if list.Total > len(list.Workflows) {
-		return nil, nil
-	}
-	active := map[int64]bool{}
-	for _, w := range list.Workflows {
-		active[w.ID] = w.State == "active"
-	}
-	return active, nil
+	return nil, errTooManyWorkflows
 }
 
 func toRun(r apiRun) model.Run {
@@ -313,93 +404,6 @@ func toRun(r apiRun) model.Run {
 	if r.Status == "completed" {
 		// 실행 목록에는 완료 시각이 없어 마지막 갱신 시각을 쓴다.
 		out.CompletedAt = r.UpdatedAt
-	}
-	return out
-}
-
-// loadFailedJobs는 최근 실패와 워크플로별 최신 실패의 Job을 채운다.
-// 완료된 실행 시도의 결과는 바뀌지 않으므로 한 번만 조회한다.
-func (c *Client) loadFailedJobs(ctx context.Context, root, repoKey string, runs []model.Run) error {
-	c.mu.Lock()
-	known := c.jobs[repoKey]
-	c.mu.Unlock()
-	keep := map[string][]model.Job{}
-	latest := report.LatestConclusive(runs)
-	n := 0
-	for i := range runs {
-		r := &runs[i]
-		if r.Outcome() != model.OutcomeFailure {
-			continue
-		}
-		n++
-		key := fmt.Sprintf("%d.%d", r.ID, r.Attempt)
-		jobs, ok := known[key]
-		if !ok {
-			if n > recentFailures && latest[r.WorkflowID].ID != r.ID {
-				continue
-			}
-			var err error
-			if jobs, err = c.failedJobs(ctx, root, r.ID); err != nil {
-				if fatal(ctx, err) {
-					return err
-				}
-				continue // 다음 조회 때 다시 시도한다
-			}
-		}
-		keep[key] = jobs
-		r.JobsLoaded, r.FailedJobs = true, jobs
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.jobs[repoKey] = keep
-	return nil
-}
-
-func (c *Client) failedJobs(ctx context.Context, root string, runID int64) ([]model.Job, error) {
-	out := []model.Job{}
-	for page := 1; page <= maxJobPages; page++ {
-		var list struct {
-			Jobs []struct {
-				Name        string       `json:"name"`
-				Conclusion  string       `json:"conclusion"`
-				URL         string       `json:"html_url"`
-				StartedAt   time.Time    `json:"started_at"`
-				CompletedAt time.Time    `json:"completed_at"`
-				Steps       []model.Step `json:"steps"`
-			} `json:"jobs"`
-		}
-		path := fmt.Sprintf("%s/actions/runs/%d/jobs?filter=latest&per_page=100&page=%d", root, runID, page)
-		if err := c.get(ctx, path, &list); err != nil {
-			return nil, err
-		}
-		for _, j := range list.Jobs {
-			if j.Conclusion != "failure" && j.Conclusion != "timed_out" {
-				continue
-			}
-			job := model.Job{Name: j.Name, Conclusion: j.Conclusion, URL: safeURL(j.URL), FailedSteps: stepsWith(j.Steps, "failure", "timed_out")}
-			if len(job.FailedSteps) == 0 && j.Conclusion == "timed_out" {
-				job.FailedSteps = stepsWith(j.Steps, "cancelled") // 시간 초과로 중단된 단계
-			}
-			if j.CompletedAt.After(j.StartedAt) {
-				job.DurationSec = int64(j.CompletedAt.Sub(j.StartedAt) / time.Second)
-			}
-			out = append(out, job)
-		}
-		if len(list.Jobs) < 100 {
-			break
-		}
-	}
-	return out, nil
-}
-
-func stepsWith(steps []model.Step, conclusions ...string) []model.Step {
-	out := []model.Step{}
-	for _, s := range steps {
-		for _, c := range conclusions {
-			if s.Conclusion == c {
-				out = append(out, s)
-			}
-		}
 	}
 	return out
 }
@@ -425,7 +429,7 @@ func (c *Client) deployments(ctx context.Context, root string) ([]model.Deployme
 			continue
 		}
 		seen[d.Environment] = true
-		dep := model.Deployment{ID: d.ID, Environment: d.Environment, State: "pending", Ref: d.Ref, SHA: d.SHA, CreatedAt: d.CreatedAt, UpdatedAt: d.CreatedAt}
+		dep := model.Deployment{ID: strconv.FormatInt(d.ID, 10), Source: model.DeployFromGitHub, Environment: d.Environment, State: "pending", Ref: d.Ref, SHA: d.SHA, CreatedAt: d.CreatedAt, UpdatedAt: d.CreatedAt}
 		if d.Creator != nil {
 			dep.Creator = d.Creator.Login
 		}
