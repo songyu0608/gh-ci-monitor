@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>gh-ci-monitor</title>
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+<script src="app.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <p class="brand">gh-ci-monitor</p>
+  <p class="updated" id="updated"></p>
+  <button type="button" id="notify" hidden>브라우저 알림 켜기</button>
+  <button type="button" id="refresh" hidden>지금 조회</button>
+</header>
+<div id="notices" role="status"></div>
+<main>
+  <section class="now" aria-labelledby="headline">
+    <h1 id="headline">상태를 불러오는 중입니다</h1>
+    <ul class="incidents" id="incidents"></ul>
+  </section>
+  <section class="board" aria-labelledby="board-title">
+    <div class="board-head">
+      <h2 id="board-title">저장소</h2>
+      <div class="filters" role="group" aria-label="저장소 거르기" id="filters"></div>
+    </div>
+    <ul class="legend" aria-label="막대 범례">
+      <li><i class="key success"></i>성공</li>
+      <li><i class="key failure"></i>실패</li>
+      <li><i class="key active"></i>진행 중</li>
+      <li><i class="key neutral"></i>취소 등</li>
+      <li class="hint">막대 높이는 워크플로별 실행시간, 오른쪽이 최신입니다</li>
+    </ul>
+    <div id="repos"></div>
+  </section>
+  <section class="log" aria-labelledby="log-title">
+    <h2 id="log-title">알림 기록</h2>
+    <ol id="events"></ol>
+  </section>
+</main>
+<div id="tip" role="tooltip" hidden></div>
+<noscript>이 화면을 보려면 JavaScript가 필요합니다.</noscript>
+</body>
+</html>
