@@ -66,7 +66,7 @@ go build -o gh-ci-monitor ./cmd/gh-ci-monitor
 | `poll_interval` | `60s` | 조회 주기. 30초 이상 |
 | `history` | `50` | 성공률과 실행시간을 계산할 완료 실행 수. 1~100 |
 | `repositories[].branch` | 기본 브랜치 | 모니터링할 브랜치. 여러 브랜치를 보려면 같은 저장소를 브랜치별로 등록 |
-| `repositories[].public` | `false` | 공개해도 되는 저장소. `guard`의 이름 검사에서 제외 |
+| `repositories[].public` | `false` | 공개해도 되는 저장소. 마지막 조회에서도 Public으로 확인되면 `guard`의 이름 검사에서 제외 |
 | `repositories[].deploy` | 없음 | 배포로 볼 Actions 단계. [아래](#actions에서-직접-배포하는-경우) 참고 |
 | `notify.recovery` | `true` | 복구 알림 전송 |
 | `notify.deploy_failure` | `true` | 배포 실패 알림 전송 |
@@ -150,7 +150,7 @@ GitHub 배포 기록은 Job에 `environment`를 지정하거나 Deployments API�
 - 실제 데이터를 정적 사이트로 내보내는 기능은 없습니다.
 - 토큰과 Webhook URL은 로그, 오류 메시지, API 응답에 나오지 않습니다.
 - 상태 파일에는 Private 저장소 이름과 커밋 제목이 평문으로 들어갑니다. 권한은 `0600`입니다.
-- Private 저장소의 외부 알림에는 이벤트 종류와 시각만 보냅니다. 이름, 제목, 실패 단계, 링크를 포함하려면 `notify.private_details`를 켜고 채널의 공개 범위를 확인하세요. Public 저장소의 알림은 상세 내용을 포함하지만, 전송을 기다리는 동안 Private으로 바뀌었거나 조회할 수 없게 되면 종류와 시각만 보냅니다.
+- Private 저장소의 외부 알림에는 이벤트 종류와 시각만 보냅니다. 이름, 제목, 실패 단계, 링크를 포함하려면 `notify.private_details`를 켜고 채널의 공개 범위를 확인하세요. Public 저장소의 알림은 상세 내용을 포함하지만, 보내기 직전의 조회에서 Public으로 확인된 경우에만 그렇습니다. 조회에 실패했거나 API 한도로 조회를 멈춘 동안에는 종류와 시각만 보냅니다.
 
 ### 공개 전 점검
 
@@ -160,7 +160,7 @@ GitHub 배포 기록은 Job에 `environment`를 지정하거나 Deployments API�
    ./gh-ci-monitor guard
    ```
 
-   등록한 저장소는 모두 비공개로 간주합니다. 이름이 나와도 되는 저장소에만 설정에서 `"public": true`를 지정하세요. 지정했더라도 마지막 조회에서 Private이었다면 계속 검사합니다.
+   등록한 저장소는 모두 비공개로 간주합니다. 이름이 나와도 되는 저장소에만 설정에서 `"public": true`를 지정하세요. 지정했더라도 `serve`의 마지막 조회에서 Public으로 확인되지 않았다면(조회한 적 없음, 조회 실패, API 한도 초과 포함) 계속 검사하며, `guard`가 그 개수를 알려 줍니다. `serve`를 끈 뒤에 바뀐 공개 여부는 알 수 없으므로 검사 직전에 `serve`로 다시 조회하는 것이 안전합니다.
 
 2. `guard`가 보지 않는 것을 직접 확인합니다.
 
