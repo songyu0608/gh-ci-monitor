@@ -1,0 +1,17 @@
+# 빌드 결과
+/gh-ci-monitor
+/gh-ci-monitor.exe
+/site/
+*.test
+*.out
+
+# 개인 설정과 비밀정보. 기본 경로는 저장소 밖이며, 이 목록은 실수에 대비한 2차 방어다
+config.json
+*.local.json
+state.json
+state.json.corrupt
+.env
+.env.*
+*.token
+*.pem
+*.key
