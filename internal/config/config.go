@@ -165,18 +165,22 @@ func Parse(b []byte) (Config, error) {
 }
 
 // ProtectedNames는 공개 파일에 나오면 안 되는 저장소 이름이다.
-// 설정에 public을 명시한 저장소만 제외한다. 명시했더라도 마지막 조회에서 Private이었다면 보호한다.
-func (c Config) ProtectedNames(lastKnownPrivate map[string]bool) []string {
-	out := []string{}
+// 설정에 public을 명시했고 마지막 조회에서도 공개로 확인된 저장소만 제외한다.
+// unverified는 명시했지만 확인되지 않아 보호한 저장소의 수다.
+func (c Config) ProtectedNames(confirmedPublic map[string]bool) (names []string, unverified int) {
 	seen := map[string]bool{}
 	for _, r := range c.Repos {
 		full := model.RepoRef{Owner: r.Owner, Name: r.Name}.Key()
-		if !seen[full] && (!c.public[full] || lastKnownPrivate[full]) {
-			out = append(out, r.FullName())
+		if seen[full] || c.public[full] && confirmedPublic[full] {
+			continue
 		}
 		seen[full] = true
+		names = append(names, r.FullName())
+		if c.public[full] {
+			unverified++
+		}
 	}
-	return out
+	return names, unverified
 }
 
 func Load(path string) (Config, error) {

@@ -151,6 +151,11 @@ func TestPageHasNoHardcodedText(t *testing.T) {
 			t.Errorf("app.js:%d %s", i+1, strings.TrimSpace(line))
 		}
 	}
+	// el(태그, 속성, "문구")처럼 자식으로 직접 넣은 글자는 언어와 관계없이 번역 대상이다.
+	child := regexp.MustCompile(`\}, "[^"]*\p{L}[^"]*"`)
+	for _, m := range child.FindAllString(read(t, "app.js"), -1) {
+		t.Errorf("app.js: 번역되지 않는 문구 %s", m)
+	}
 	page := regexp.MustCompile(`(?s)<noscript>.*?</noscript>|<button[^>]*data-lang.*?</button>`).ReplaceAllString(read(t, "index.html"), "")
 	if hangul.MatchString(page) {
 		t.Error("index.html에 번역되지 않는 문구가 있음")

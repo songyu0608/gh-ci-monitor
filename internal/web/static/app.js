@@ -185,8 +185,13 @@ function deployState(d) {
   return state(kind, label("deploy", d.state));
 }
 
-// 이전 데이터의 "정상"은 지금도 정상이라는 뜻이 아니므로 초록색으로 표시하지 않는다.
-const repoState = (r) => (r.stale && r.health === "passing" ? state("unconfirmed", t("row.wasPassing")) : state(r.health, label("health", r.health)));
+function repoState(r) {
+  // 이전 데이터의 "정상"은 지금도 정상이라는 뜻이 아니므로 초록색으로 표시하지 않는다.
+  if (r.stale && r.health === "passing") return state("unconfirmed", t("row.wasPassing"));
+  // 실행은 있지만 취소 등으로 성공이나 실패가 정해지지 않은 경우를 "기록 없음"과 구분한다.
+  if (r.health === "unknown" && r.runs.length) return state("unknown", t("detail.noConclusive"));
+  return state(r.health, label("health", r.health));
+}
 
 function repoRow(r) {
   const isOpen = open.has(r.key);
@@ -197,7 +202,7 @@ function repoRow(r) {
     el("button", { type: "button", class: "row", id: `row-${r.key}`, "aria-expanded": String(isOpen), onclick: () => { if (!open.delete(r.key)) open.add(r.key); render(); } },
       el("span", { class: "who" },
         el("span", { class: "name" }, el("span", { class: "owner" }, `${r.owner}/`), r.name),
-        el("span", { class: "meta" }, repoState(r), r.running && state("active", t("run.running")), r.branch && el("span", {}, r.branch), r.private && el("span", { class: "tag" }, "Private"), r.stale && el("span", { class: "tag" }, t("row.stale")))),
+        el("span", { class: "meta" }, repoState(r), r.running && state("active", t("run.running")), r.branch && el("span", {}, r.branch), r.visibility === "private" && el("span", { class: "tag" }, t("row.private")), r.stale && el("span", { class: "tag" }, t("row.stale")))),
       strip(r),
       el("span", {}, el("span", { class: "figure" }, percent(r.success_rate)), el("small", {}, t("row.successRate"))),
       el("span", {}, el("span", { class: "figure" }, r.median_duration_sec === null ? "–" : roughly(r.median_duration_sec)), el("small", {}, t("row.duration"))),

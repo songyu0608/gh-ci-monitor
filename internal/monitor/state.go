@@ -3,15 +3,21 @@ package monitor
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/songyu0608/gh-ci-monitor/internal/alert"
 	"github.com/songyu0608/gh-ci-monitor/internal/model"
 )
 
-const stateVersion = 3
+// stateVersion을 올릴 때는 migrate에 이전 형식의 변환을 추가하고 testdata에 실제 파일을 남긴다.
+const stateVersion = 4
+
+var errNewerState = errors.New("더 새로운 버전의 gh-ci-monitor가 만든 상태 파일입니다. 프로그램을 업데이트하세요")
 
 // persisted는 재시작 후에도 유지할 내용이다. Private 저장소 이름과 커밋 제목이 들어 있으므로
 // 저장소 밖에 0600 권한으로 저장한다.
@@ -29,8 +35,9 @@ type delivery struct {
 	Event   model.Event `json:"event"`
 }
 
-// loadState는 상태 파일을 읽는다. 파일이 손상되었으면 옆에 보관하고 corrupt=true를 돌려준다.
-func loadState(path string) (st persisted, corrupt bool, err error) {
+// loadState는 상태 파일을 읽고 이전 형식이면 변환한다.
+// 해석할 수 없는 파일은 옆에 보관하고 corrupt=true를 돌려준다. 이때 모든 저장소의 공개 여부는 "모름"이 된다.
+func loadState(path string, now time.Time) (st persisted, corrupt bool, err error) {
 	empty := persisted{Version: stateVersion, Alerts: map[string]alert.State{}, Repos: map[string]model.RepoStatus{}}
 	if path == "" {
 		return empty, false, nil
@@ -42,7 +49,11 @@ func loadState(path string) (st persisted, corrupt bool, err error) {
 	if err != nil {
 		return empty, false, err
 	}
-	if json.Unmarshal(b, &st) != nil || st.Version != stateVersion || st.Alerts == nil || st.Repos == nil {
+	st, err = migrate(b, now)
+	if errors.Is(err, errNewerState) {
+		return empty, false, err
+	}
+	if err != nil {
 		return empty, true, os.Rename(path, path+".corrupt")
 	}
 	return st, false, nil
@@ -73,9 +84,9 @@ func saveState(path string, st persisted) error {
 	return os.Rename(tmp.Name(), path)
 }
 
-// PrivateRepos는 마지막 조회에서 Private이었던 저장소를 돌려준다. guard 명령이 사용한다.
-// 공개 여부는 언제든 바뀔 수 있으므로 "Public이었다"는 기록은 제공하지 않는다.
-func PrivateRepos(path string) (map[string]bool, error) {
+// ConfirmedPublic은 마지막 조회에서 공개로 확인된 저장소를 돌려준다. guard 명령이 사용한다.
+// 같은 저장소의 등록 건이 여러 개면 모두 공개로 확인되어야 한다. visibility가 없는 이전 형식은 근거로 쓰지 않는다.
+func ConfirmedPublic(path string) (map[string]bool, error) {
 	out := map[string]bool{}
 	b, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -86,18 +97,19 @@ func PrivateRepos(path string) (map[string]bool, error) {
 	}
 	var st struct {
 		Repos map[string]struct {
-			Owner   string `json:"owner"`
-			Name    string `json:"name"`
-			Private bool   `json:"private"`
+			Owner      string           `json:"owner"`
+			Name       string           `json:"name"`
+			Visibility model.Visibility `json:"visibility"`
 		} `json:"repos"`
 	}
 	if err := json.Unmarshal(b, &st); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("상태 파일을 해석할 수 없습니다: %w", err)
 	}
 	for _, r := range st.Repos {
-		if r.Private {
-			out[model.RepoRef{Owner: r.Owner, Name: r.Name}.Key()] = true
-		}
+		full := model.RepoRef{Owner: r.Owner, Name: r.Name}.Key()
+		before, seen := out[full]
+		out[full] = r.Visibility == model.VisibilityPublic && (before || !seen)
 	}
+	maps.DeleteFunc(out, func(_ string, public bool) bool { return !public })
 	return out, nil
 }

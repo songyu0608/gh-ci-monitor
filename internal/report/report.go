@@ -16,7 +16,7 @@ const maxListedRuns = 30
 func Build(data model.RepoData, window int, now time.Time) model.RepoStatus {
 	st := model.RepoStatus{
 		Key: data.Ref.Key(), Owner: data.Ref.Owner, Name: data.Ref.Name,
-		Branch: data.Branch, Private: data.Private, URL: data.URL,
+		Branch: data.Branch, Visibility: model.VisibilityOf(data.Private), URL: data.URL,
 		FetchedAt:        now,
 		Health:           model.HealthUnknown,
 		Workflows:        workflows(data.Runs, data.Unconfirmed, window),

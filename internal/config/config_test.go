@@ -167,11 +167,11 @@ func TestProtectedNames(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// 명시하지 않았거나, 브랜치별 등록이 엇갈리거나, 마지막 조회에서 Private이었으면 보호한다.
-	got := c.ProtectedNames(map[string]bool{"a/closed": true})
+	// 명시하지 않았거나, 브랜치별 등록이 엇갈리거나, 마지막 조회에서 공개를 확인하지 못했으면 보호한다.
+	got, unverified := c.ProtectedNames(map[string]bool{"a/default": true, "a/open": true, "a/mixed": true})
 	want := []string{"a/default", "a/mixed", "a/Closed"}
-	if !slices.Equal(got, want) {
-		t.Errorf("got=%v, want %v", got, want)
+	if !slices.Equal(got, want) || unverified != 1 {
+		t.Errorf("got=%v unverified=%d, want %v 1", got, unverified, want)
 	}
 }
 

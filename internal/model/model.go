@@ -19,6 +19,33 @@ const (
 	HealthError       Health = "error" // 조회 자체가 실패했고 이전 데이터도 없음
 )
 
+// Visibility는 저장소의 공개 여부다. 확인하지 못한 상태를 공개와 구분하기 위해 bool 대신 세 값을 쓴다.
+// 빈 값이 "모름"이므로 초기화나 이관에서 값이 빠져도 공개로 읽히지 않는다.
+type Visibility string
+
+const (
+	VisibilityUnknown Visibility = "" // 공개로 취급하지 않는다
+	VisibilityPublic  Visibility = "public"
+	VisibilityPrivate Visibility = "private"
+)
+
+// VisibilityOf는 성공한 조회 결과를 바꾼다.
+func VisibilityOf(private bool) Visibility {
+	if private {
+		return VisibilityPrivate
+	}
+	return VisibilityPublic
+}
+
+// AfterFailure는 조회에 실패했을 때의 공개 여부다. 비공개는 유지하고 공개는 취소한다.
+// 공개 저장소를 갑자기 조회할 수 없게 되었다면 비공개로 바뀌었을 수 있기 때문이다.
+func (v Visibility) AfterFailure() Visibility {
+	if v == VisibilityPublic {
+		return VisibilityUnknown
+	}
+	return v
+}
+
 // Outcome은 실행 하나를 집계 관점에서 분류한 값이다.
 type Outcome string
 
@@ -195,7 +222,7 @@ type RepoStatus struct {
 	Owner            string           `json:"owner"`
 	Name             string           `json:"name"`
 	Branch           string           `json:"branch"`
-	Private          bool             `json:"private"`
+	Visibility       Visibility       `json:"visibility"`
 	URL              string           `json:"url,omitempty"`
 	Health           Health           `json:"health"`
 	Running          bool             `json:"running"`

@@ -59,7 +59,7 @@ type Monitor struct {
 }
 
 func New(opt Options) (*Monitor, error) {
-	st, corrupt, err := loadState(opt.StatePath)
+	st, corrupt, err := loadState(opt.StatePath, opt.Now())
 	if err != nil {
 		return nil, fmt.Errorf("상태 파일을 읽을 수 없습니다: %w", err)
 	}
@@ -150,15 +150,17 @@ func (m *Monitor) Poll(ctx context.Context) {
 	m.mu.RLock()
 	paused := now.Before(m.paused)
 	m.mu.RUnlock()
+	confirmed := map[string]bool{} // 조회를 건너뛴 주기에는 공개로 확인된 저장소가 없다
 	if !paused {
 		results := m.fetchAll(ctx)
 		if ctx.Err() != nil {
 			return // 종료 중에 끊긴 조회를 오류로 기록하지 않는다
 		}
 		m.apply(results, now)
+		confirmed = m.confirmedPublic(results)
 		m.save() // 전송 도중 종료되어도 알림을 잃지 않도록 먼저 저장한다
 	}
-	if m.deliver(ctx, now) {
+	if m.deliver(ctx, now, confirmed) {
 		m.save()
 	}
 }
@@ -200,6 +202,7 @@ func (m *Monitor) apply(results []result, now time.Time) {
 			}
 			r := m.st.Repos[key]
 			r.Error, r.Stale = model.MessageOf(res.err), !r.FetchedAt.IsZero()
+			r.Visibility = r.Visibility.AfterFailure()
 			if !r.Stale {
 				r.Health = model.HealthError
 			}
@@ -227,9 +230,10 @@ func (m *Monitor) apply(results []result, now time.Time) {
 	}
 }
 
-// deliver는 대기 중인 알림을 보낸다. 실패한 알림은 다음 조회 때 다시 시도하고 24시간이 지나면 버린다.
+// deliver는 대기 중인 알림을 보낸다. 이번 주기에 공개로 확인된 저장소가 아니면 상세 내용을 뺀다.
+// 실패한 알림은 다음 조회 때 다시 시도하고 24시간이 지나면 버린다.
 // 대기 목록이 바뀌었으면 true를 돌려준다.
-func (m *Monitor) deliver(ctx context.Context, now time.Time) bool {
+func (m *Monitor) deliver(ctx context.Context, now time.Time, confirmed map[string]bool) bool {
 	m.mu.RLock()
 	pending := slices.Clone(m.st.Pending)
 	m.mu.RUnlock()
@@ -252,7 +256,7 @@ func (m *Monitor) deliver(ctx context.Context, now time.Time) bool {
 			continue
 		}
 		e := d.Event
-		if !m.opt.PrivateDetails && !m.knownPublic(e) {
+		if !m.opt.PrivateDetails && (e.Private || !confirmed[strings.ToLower(e.Repo)]) {
 			e = notify.Redact(e)
 		}
 		if err := n.Send(ctx, e); err != nil {
@@ -267,20 +271,17 @@ func (m *Monitor) deliver(ctx context.Context, now time.Time) bool {
 	return len(left) != len(pending)
 }
 
-// knownPublic은 이벤트의 저장소가 감지 당시에도 지금도 Public으로 확인되는지 알려 준다.
-// 전송을 기다리는 동안 Private으로 바뀌었거나 조회할 수 없게 되었다면 공개로 보지 않는다.
-func (m *Monitor) knownPublic(e model.Event) bool {
-	if e.Private {
-		return false
+// confirmedPublic은 방금 받은 응답으로 공개가 확인된 저장소를 고른다.
+// 저장된 상태가 아니라 이번 조회 결과만 보므로, 조회 실패나 한도 초과로 확인하지 못한 저장소는 들어가지 않는다.
+// 같은 저장소를 브랜치별로 등록했다면 모두 공개로 확인되어야 한다.
+func (m *Monitor) confirmedPublic(results []result) map[string]bool {
+	out := map[string]bool{}
+	for i, res := range results {
+		full := strings.ToLower(m.opt.Refs[i].FullName())
+		before, seen := out[full]
+		out[full] = res.err == nil && !res.data.Private && (before || !seen)
 	}
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	for _, r := range m.st.Repos {
-		if strings.EqualFold(r.Owner+"/"+r.Name, e.Repo) && (r.Private || r.Stale || !r.Error.IsZero()) {
-			return false
-		}
-	}
-	return true
+	return out
 }
 
 func (m *Monitor) save() {

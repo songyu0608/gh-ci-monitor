@@ -179,27 +179,43 @@ func TestGuardProtectsNamesUnlessMarkedPublic(t *testing.T) {
 		t.Fatal(err)
 	}
 	stateDir := t.TempDir()
-	guard := func(public bool) int {
+	guard := func(public bool) (int, string) {
 		p := writeConfig(t, fmt.Sprintf(`{"state_dir":%q,"repositories":[{"name":"octo/app","public":%v}]}`, stateDir, public))
-		code, _, _ := exec(t, nil, "guard", "-dir", repo, "-config", p)
-		return code
+		code, out, _ := exec(t, nil, "guard", "-dir", repo, "-config", p)
+		return code, out
 	}
-	state := func(private bool) {
-		body := fmt.Sprintf(`{"repos":{"octo/app":{"owner":"octo","name":"app","private":%v,"stale":true,"fetched_at":"2020-01-01T00:00:00Z"}}}`, private)
-		if err := os.WriteFile(filepath.Join(stateDir, "state.json"), []byte(body), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if guard(false) != 1 || guard(true) != 0 {
-		t.Error("public을 명시한 저장소만 제외해야 한다")
-	}
-	state(false) // 예전에 Public이었다는 기록은 근거가 되지 않는다
-	if guard(false) != 1 {
-		t.Error("과거의 Public 판정을 신뢰하면 안 된다")
-	}
-	state(true) // public으로 적었더라도 마지막 조회에서 Private이었다면 보호한다
-	if guard(true) != 1 {
-		t.Error("Private으로 확인된 저장소는 보호해야 한다")
+	for name, tt := range map[string]struct {
+		public bool
+		state  string // 비어 있으면 상태 파일 없음
+		want   int
+	}{
+		"명시했고 공개로 확인됨":         {true, `{"version":4,"repos":{"k":{"owner":"octo","name":"app","visibility":"public"}}}`, 0},
+		"명시하지 않음":              {false, `{"version":4,"repos":{"k":{"owner":"octo","name":"app","visibility":"public"}}}`, 1},
+		"명시했지만 Private":        {true, `{"version":4,"repos":{"k":{"owner":"octo","name":"app","visibility":"private"}}}`, 1},
+		"명시했지만 확인 실패":          {true, `{"version":4,"repos":{"k":{"owner":"octo","name":"app","visibility":""}}}`, 1},
+		"명시했지만 조회한 적 없음":       {true, "", 1},
+		"명시했지만 이전 형식":          {true, `{"version":3,"repos":{"k":{"owner":"octo","name":"app","private":false}}}`, 1},
+		"상태 파일 손상은 통과가 아니라 오류": {true, `{broken`, 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(stateDir, "state.json")
+			_ = os.Remove(path)
+			if tt.state != "" {
+				if err := os.WriteFile(path, []byte(tt.state), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			code, out := guard(tt.public)
+			if code != tt.want {
+				t.Errorf("code=%d, want %d\n%s", code, tt.want, out)
+			}
+			if strings.Contains(out, "octo/app") {
+				t.Errorf("출력에 이름이 노출됨: %s", out)
+			}
+			if tt.public && tt.want == 1 && !strings.Contains(out, "확인되지 않") {
+				t.Errorf("보호한 이유를 알려야 한다: %s", out)
+			}
+		})
 	}
 }
 
@@ -217,6 +233,17 @@ func TestCheckReportsUnconfirmed(t *testing.T) {
 	}
 	if exitCode(model.Snapshot{Repos: []model.RepoStatus{{Health: model.HealthUnconfirmed}}}) != 2 {
 		t.Error("미확인은 성공 종료가 아니다")
+	}
+}
+
+func TestCheckDistinguishesNoVerdictFromNoRuns(t *testing.T) {
+	var b strings.Builder
+	printSummary(&b, model.Snapshot{Repos: []model.RepoStatus{
+		{Owner: "a", Name: "none", Health: model.HealthUnknown},
+		{Owner: "a", Name: "cancelled", Health: model.HealthUnknown, Runs: []model.Run{{Status: "completed", Conclusion: "cancelled"}}},
+	}})
+	if !strings.Contains(b.String(), "[기록 없음] a/none") || !strings.Contains(b.String(), "[판정 불가] a/cancelled") {
+		t.Error(b.String())
 	}
 }
 

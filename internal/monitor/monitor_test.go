@@ -287,19 +287,75 @@ func TestPublicEventsKeepDetails(t *testing.T) {
 	}
 }
 
-func TestPrivateReposReadsLastKnownVisibility(t *testing.T) {
+func TestVisibilityFailsClosed(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.json")
-	s := newSource(appData(1, "success"))
+	d := appData(1, "success")
+	s := newSource(d)
 	m := mustNew(t, opts(s, path))
-	m.Poll(context.Background())
-	s.errs[app.Key()] = errors.New("x")
-	m.Poll(context.Background())
-	got, err := PrivateRepos(path)
-	if err != nil || !got["octo/app"] {
-		t.Errorf("got=%v err=%v", got, err)
+	want := func(step string, v model.Visibility) {
+		t.Helper()
+		if got := m.Snapshot().Repos[0].Visibility; got != v {
+			t.Errorf("%s: visibility=%q, want %q", step, got, v)
+		}
+		confirmed, err := ConfirmedPublic(path)
+		if err != nil || confirmed["octo/app"] != (v == model.VisibilityPublic) {
+			t.Errorf("%s: confirmed=%v err=%v", step, confirmed, err)
+		}
 	}
-	if got, err := PrivateRepos(filepath.Join(t.TempDir(), "none")); err != nil || len(got) != 0 {
-		t.Errorf("got=%v err=%v", got, err)
+	poll := func(private bool, err error) {
+		d.Private = private
+		s.data[app.Key()], s.errs = d, map[string]error{}
+		if err != nil {
+			s.errs[app.Key()] = err
+		}
+		m.Poll(context.Background())
+	}
+	want("조회 전", model.VisibilityUnknown)
+	poll(false, errors.New("404"))
+	want("첫 조회 실패", model.VisibilityUnknown)
+	poll(false, nil)
+	want("공개 확인", model.VisibilityPublic)
+	poll(false, errors.New("404")) // Private으로 바뀌어 접근 권한을 잃은 것일 수 있다
+	want("공개였다가 조회 실패", model.VisibilityUnknown)
+	poll(true, nil)
+	want("비공개 확인", model.VisibilityPrivate)
+	poll(false, errors.New("404"))
+	want("비공개였다가 조회 실패", model.VisibilityPrivate)
+	poll(false, &model.RateLimitError{Until: t0})
+	want("비공개였다가 한도 초과", model.VisibilityPrivate)
+	poll(false, nil)
+	want("다시 공개 확인", model.VisibilityPublic)
+	poll(false, &model.RateLimitError{Until: t0.Add(time.Hour)})
+	want("공개였다가 한도 초과", model.VisibilityUnknown)
+}
+
+func TestConfirmedPublicNeedsEveryBranchEntry(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	write := func(body string) {
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	entry := func(name, v string) string {
+		return `{"owner":"` + strings.Split(name, "/")[0] + `","name":"` + strings.Split(name, "/")[1] + `","visibility":"` + v + `"}`
+	}
+	for other, want := range map[string]bool{"public": true, "private": false, "": false} {
+		write(`{"version":4,"repos":{"octo/app":` + entry("octo/app", "public") + `,"octo/app@rel":` + entry("Octo/App", other) + `}}`)
+		if got, err := ConfirmedPublic(path); err != nil || got["octo/app"] != want {
+			t.Errorf("다른 등록 건 %q: got=%v err=%v", other, got, err)
+		}
+	}
+	// 이전 형식의 private=false는 "공개"인지 "모름"인지 구분할 수 없으므로 근거로 쓰지 않는다.
+	write(`{"version":3,"repos":{"octo/app":{"owner":"octo","name":"app","private":false}}}`)
+	if got, err := ConfirmedPublic(path); err != nil || got["octo/app"] {
+		t.Errorf("이전 형식: got=%v err=%v", got, err)
+	}
+	write(`{broken`)
+	if _, err := ConfirmedPublic(path); err == nil {
+		t.Error("읽을 수 없는 상태 파일은 오류여야 한다")
+	}
+	if got, err := ConfirmedPublic(path + ".none"); err != nil || len(got) != 0 {
+		t.Errorf("파일 없음: got=%v err=%v", got, err)
 	}
 }
 
@@ -347,6 +403,104 @@ func TestEventIsRedactedWhenAnotherBranchEntryIsPrivate(t *testing.T) {
 	bad.Private = false
 	s.data[app.Key()] = bad
 	m.Poll(context.Background())
+	if len(r.got) != 1 || r.got[0].Repo == "octo/app" {
+		t.Errorf("sent=%+v", r.got)
+	}
+}
+
+// orderedSource는 first의 조회가 끝난 뒤에 나머지를 조회해 실행 순서를 고정한다.
+type orderedSource struct {
+	*source
+	first string
+	mu    sync.Mutex
+	done  chan struct{}
+}
+
+func (s *orderedSource) reset() { s.mu.Lock(); s.done = make(chan struct{}); s.mu.Unlock() }
+
+func (s *orderedSource) Fetch(ctx context.Context, ref model.RepoRef) (model.RepoData, error) {
+	s.mu.Lock()
+	done := s.done
+	s.mu.Unlock()
+	if ref.Key() == s.first {
+		defer close(done)
+	} else {
+		<-done
+	}
+	return s.source.Fetch(ctx, ref)
+}
+
+// 한 저장소가 요청 한도에 걸려 조회가 멈추면, 다시 확인하지 못한 저장소의 상세 내용을 재전송하면 안 된다.
+func TestRetryWhilePausedDoesNotRevealDetails(t *testing.T) {
+	other := model.RepoRef{Owner: "octo", Name: "other"}
+	public := func(id int64, conclusion string) model.RepoData {
+		d := appData(id, conclusion)
+		d.Private = false
+		return d
+	}
+	for name, limitApp := range map[string]bool{"다른 저장소가 한도에 걸림": false, "같은 저장소가 한도에 걸림": true} {
+		t.Run(name, func(t *testing.T) {
+			now := t0
+			s := newSource(public(1, "success"))
+			s.data[other.Key()] = model.RepoData{Ref: other}
+			chans := []*recorder{{name: "A"}, {name: "B"}, {name: "C"}}
+			o := opts(s, "", chans[0], chans[1], chans[2])
+			ordered := &orderedSource{source: s, first: app.Key()}
+			o.Source = ordered
+			o.Refs, o.Now = append(o.Refs, other), func() time.Time { return now }
+			m := mustNew(t, o)
+			poll := func() { ordered.reset(); m.Poll(context.Background()) }
+			poll()
+
+			for _, c := range chans {
+				c.err = errors.New("503")
+			}
+			s.data[app.Key()] = public(2, "failure")
+			limit := &model.RateLimitError{Until: t0.Add(10 * time.Minute)}
+			if limitApp {
+				poll() // 감지와 첫 전송 실패
+				s.errs[app.Key()] = limit
+			} else {
+				s.errs[other.Key()] = limit
+			}
+			poll()
+
+			s.data[app.Key()] = appData(2, "failure") // 멈춘 동안 Private으로 전환
+			for _, c := range chans {
+				c.err = nil
+			}
+			calls := s.calls
+			now = now.Add(time.Minute)
+			poll()
+			if s.calls != calls {
+				t.Fatalf("한도 중 조회가 일어남: %d", s.calls-calls)
+			}
+			for _, c := range chans {
+				if len(c.got) != 1 || c.got[0].Repo == "octo/app" || c.got[0].Title+c.got[0].URL != "" {
+					t.Errorf("%s: sent=%+v", c.name, c.got)
+				}
+			}
+		})
+	}
+}
+
+// 재시작 직후 저장된 "공개" 기록만으로는 상세 내용을 보내지 않는다.
+func TestRestartDoesNotTrustStoredPublic(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	public := func(id int64, conclusion string) model.RepoData {
+		d := appData(id, conclusion)
+		d.Private = false
+		return d
+	}
+	s := newSource(public(1, "success"))
+	m := mustNew(t, opts(s, path, &recorder{name: "A", err: errors.New("503")}))
+	m.Poll(context.Background())
+	s.data[app.Key()] = public(2, "failure")
+	m.Poll(context.Background())
+
+	s.errs[app.Key()] = &model.RateLimitError{Until: t0.Add(time.Hour)}
+	r := &recorder{name: "A"}
+	mustNew(t, opts(s, path, r)).Poll(context.Background())
 	if len(r.got) != 1 || r.got[0].Repo == "octo/app" {
 		t.Errorf("sent=%+v", r.got)
 	}

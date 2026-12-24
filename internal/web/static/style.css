@@ -153,10 +153,11 @@ td.nowrap { white-space: nowrap; }
 #tip { position: fixed; z-index: 5; pointer-events: none; max-width: 280px; background: var(--ink); color: var(--surface); border-radius: 6px; padding: 7px 11px; font-size: 13px; line-height: 1.45; }
 #tip b { display: block; }
 
-@media (max-width: 1080px) {
+/* 저장소 행의 최소 너비(834px)와 알림 기록이 나란히 들어가지 않으면 한 열로 바꾼다 */
+@media (max-width: 1220px) {
   main { grid-template-columns: minmax(0, 1fr); }
 }
-@media (max-width: 860px) {
+@media (max-width: 900px) {
   .top, #notices, main { padding-inline: 14px; }
   .top { flex-wrap: wrap; }
   .brand { margin-right: auto; }

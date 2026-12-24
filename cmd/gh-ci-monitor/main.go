@@ -313,7 +313,11 @@ func exitCode(snap model.Snapshot) int {
 func printSummary(w io.Writer, snap model.Snapshot) {
 	label := map[model.Health]string{model.HealthPassing: "정상", model.HealthFailing: "실패", model.HealthUnknown: "기록 없음", model.HealthUnconfirmed: "미확인", model.HealthError: "조회 실패"}
 	for _, r := range snap.Repos {
-		fmt.Fprintf(w, "[%s] %s/%s", label[r.Health], r.Owner, r.Name)
+		verdict := label[r.Health]
+		if r.Health == model.HealthUnknown && len(r.Runs) > 0 {
+			verdict = "판정 불가" // 취소 등으로 성공이나 실패가 정해진 실행이 없다
+		}
+		fmt.Fprintf(w, "[%s] %s/%s", verdict, r.Owner, r.Name)
 		if r.Branch != "" {
 			fmt.Fprintf(w, " (%s)", r.Branch)
 		}
@@ -386,11 +390,15 @@ func (a app) guard(args []string) (int, error) {
 		if err != nil {
 			return 2, err
 		}
-		private, err := monitor.PrivateRepos(state)
+		confirmed, err := monitor.ConfirmedPublic(state)
 		if err != nil {
 			return 2, err
 		}
-		names = c.ProtectedNames(private)
+		var unverified int
+		names, unverified = c.ProtectedNames(confirmed)
+		if unverified > 0 {
+			fmt.Fprintf(a.stdout, "public으로 지정한 저장소 %d개는 마지막 조회에서 공개로 확인되지 않아 이름을 계속 검사합니다. serve로 다시 조회하면 갱신됩니다\n", unverified)
+		}
 	}
 	found, err := guard.Scan(dir, names)
 	if err != nil {
