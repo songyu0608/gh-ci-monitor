@@ -15,7 +15,7 @@ import (
 )
 
 // stateVersion을 올릴 때는 migrate에 이전 형식의 변환을 추가하고 testdata에 실제 파일을 남긴다.
-const stateVersion = 4
+const stateVersion = 5
 
 var errNewerState = errors.New("더 새로운 버전의 gh-ci-monitor가 만든 상태 파일입니다. 프로그램을 업데이트하세요")
 
@@ -33,6 +33,9 @@ type persisted struct {
 type delivery struct {
 	Channel string      `json:"channel"`
 	Event   model.Event `json:"event"`
+	// Event.Private은 한 브랜치의 결과다. 재시도해도 감지 당시의 전체 판정과 설정은 바꾸지 않는다.
+	PublicAtDetection         bool `json:"public_at_detection"`
+	PrivateDetailsAtDetection bool `json:"private_details_at_detection"`
 }
 
 // loadState는 상태 파일을 읽고 이전 형식이면 변환한다.

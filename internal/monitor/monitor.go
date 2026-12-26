@@ -156,8 +156,8 @@ func (m *Monitor) Poll(ctx context.Context) {
 		if ctx.Err() != nil {
 			return // 종료 중에 끊긴 조회를 오류로 기록하지 않는다
 		}
-		m.apply(results, now)
 		confirmed = m.confirmedPublic(results)
+		m.apply(results, now, confirmed)
 		m.save() // 전송 도중 종료되어도 알림을 잃지 않도록 먼저 저장한다
 	}
 	if m.deliver(ctx, now, confirmed) {
@@ -189,7 +189,7 @@ func (m *Monitor) fetchAll(ctx context.Context) []result {
 	return results
 }
 
-func (m *Monitor) apply(results []result, now time.Time) {
+func (m *Monitor) apply(results []result, now time.Time, confirmed map[string]bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.lastPoll = now
@@ -220,7 +220,11 @@ func (m *Monitor) apply(results []result, now time.Time) {
 				continue
 			}
 			for _, n := range m.opt.Notifiers {
-				m.st.Pending = append(m.st.Pending, delivery{n.Name(), e})
+				m.st.Pending = append(m.st.Pending, delivery{
+					Channel: n.Name(), Event: e,
+					PublicAtDetection:         confirmed[strings.ToLower(e.Repo)],
+					PrivateDetailsAtDetection: m.opt.PrivateDetails,
+				})
 			}
 		}
 	}
@@ -230,7 +234,7 @@ func (m *Monitor) apply(results []result, now time.Time) {
 	}
 }
 
-// deliver는 대기 중인 알림을 보낸다. 이번 주기에 공개로 확인된 저장소가 아니면 상세 내용을 뺀다.
+// deliver는 감지 때와 전송 때 모두 공개로 확인됐거나, 두 시점 모두 상세 전송을 허용한 경우에만 상세를 보낸다.
 // 실패한 알림은 다음 조회 때 다시 시도하고 24시간이 지나면 버린다.
 // 대기 목록이 바뀌었으면 true를 돌려준다.
 func (m *Monitor) deliver(ctx context.Context, now time.Time, confirmed map[string]bool) bool {
@@ -256,7 +260,9 @@ func (m *Monitor) deliver(ctx context.Context, now time.Time, confirmed map[stri
 			continue
 		}
 		e := d.Event
-		if !m.opt.PrivateDetails && (e.Private || !confirmed[strings.ToLower(e.Repo)]) {
+		public := d.PublicAtDetection && !e.Private && confirmed[strings.ToLower(e.Repo)]
+		allowPrivate := d.PrivateDetailsAtDetection && m.opt.PrivateDetails
+		if !public && !allowPrivate {
 			e = notify.Redact(e)
 		}
 		if err := n.Send(ctx, e); err != nil {

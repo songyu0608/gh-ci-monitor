@@ -6,14 +6,16 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 
 	"github.com/songyu0608/gh-ci-monitor/internal/model"
+	"github.com/songyu0608/gh-ci-monitor/internal/notify"
 )
 
 // testdata의 파일은 상태 형식 1~3을 쓰던 커밋(9cb6a00, 0b1e714, 89e466f)을 실제로 빌드해
-// 가짜 API로 만든 것이다. 저장소는 모두 가상이다.
+// 가짜 API로 만든 것이다. 4는 e1485f3에서 가상 Source와 실패한 Webhook으로 만들었다.
 // vault는 Private으로 확인된 뒤 404가 되었고, site는 실패 알림 2건을 전송하지 못한 상태다.
 var (
 	vault = model.RepoRef{Owner: "acme-demo", Name: "vault"}
@@ -44,7 +46,7 @@ func legacy(t *testing.T, version int) (Options, *source, *recorder) {
 }
 
 func TestUpgradeKeepsPrivacyAndPendingAlerts(t *testing.T) {
-	for v := 1; v <= 3; v++ {
+	for v := 1; v <= 4; v++ {
 		t.Run(fmt.Sprintf("v%d", v), func(t *testing.T) {
 			o, _, r := legacy(t, v)
 			m := mustNew(t, o)
@@ -55,8 +57,12 @@ func TestUpgradeKeepsPrivacyAndPendingAlerts(t *testing.T) {
 			if repos[0].Visibility != model.VisibilityPrivate {
 				t.Errorf("vault=%q, 기존 Private 판정을 유지해야 한다", repos[0].Visibility)
 			}
-			if repos[1].Visibility != model.VisibilityUnknown {
-				t.Errorf("site=%q, 이전 형식의 private=false는 다시 확인해야 한다", repos[1].Visibility)
+			want := model.VisibilityUnknown
+			if v == 4 {
+				want = model.VisibilityPublic // v4의 명시적 판정은 이관해도 유지한다.
+			}
+			if repos[1].Visibility != want {
+				t.Errorf("site=%q, want %q", repos[1].Visibility, want)
 			}
 			if len(repos[1].Runs) == 0 || len(m.Snapshot().Events) != 2 {
 				t.Errorf("runs=%d events=%d", len(repos[1].Runs), len(m.Snapshot().Events))
@@ -81,18 +87,24 @@ func TestUpgradeKeepsPrivacyAndPendingAlerts(t *testing.T) {
 	}
 }
 
-func TestUpgradeDoesNotRepeatAlerts(t *testing.T) {
-	for v := 1; v <= 3; v++ {
+func TestUpgradeRedactsPendingEvenAfterPublicConfirmation(t *testing.T) {
+	for v := 1; v <= 4; v++ {
 		t.Run(fmt.Sprintf("v%d", v), func(t *testing.T) {
 			o, s, r := legacy(t, v)
+			o.PrivateDetails = true // 지금의 허용으로 과거 동의까지 가정하지 않는다.
 			m := mustNew(t, o)
+			var want []model.Event
+			for _, d := range m.st.Pending {
+				want = append(want, notify.Redact(d.Event))
+			}
 			// 저장된 실행과 배포를 그대로 다시 조회한 상황
 			st := m.st.Repos[site.Key()]
 			s.data[site.Key()] = model.RepoData{Ref: site, Branch: "main", Runs: st.Runs, Deployments: st.Deployments}
 			delete(s.errs, site.Key())
 			m.Poll(context.Background())
-			if len(r.got) != 2 || r.got[0].Repo != "acme-demo/site" {
-				t.Errorf("sent=%d first=%+v, 이관된 2건만 상세와 함께 보내야 한다", len(r.got), r.got[0])
+			m.Poll(context.Background())
+			if len(r.got) != 2 || !reflect.DeepEqual(r.got, want) {
+				t.Errorf("이관한 2건만 상세 없이 한 번씩 보내야 한다: %+v", r.got)
 			}
 		})
 	}
