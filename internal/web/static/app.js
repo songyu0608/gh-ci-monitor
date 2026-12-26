@@ -5,10 +5,14 @@ const $ = (id) => document.getElementById(id);
 const SVG = "http://www.w3.org/2000/svg";
 const LIVE_POLL_MS = 15000;
 const DEMO_POLL_MS = 5000;
+const { mode, session } = document.documentElement.dataset;
+const isStatic = mode === "static";
+const isDemo = mode === "demo" || isStatic;
+const deployFailed = (d) => d.state === "failure" || d.state === "error";
 
 const FILTERS = [
   ["all", () => true],
-  ["attention", (r) => r.health === "failing" || !confirmed(r)],
+  ["attention", (r) => r.health === "failing" || !confirmed(r) || r.deployments.some(deployFailed)],
   ["running", (r) => r.running],
 ];
 const ICONS = {
@@ -18,12 +22,15 @@ const ICONS = {
 };
 
 // confirmed는 지금 상태를 믿을 수 있는지 판단한다. 조회가 끊긴 이전 데이터나 미확인 워크플로가 있으면 정상으로 취급하지 않는다.
-const confirmed = (r) => !r.stale && !r.error && r.health !== "unconfirmed" && Boolean(r.fetched_at);
+const stale = (r) => connectionLost || r.stale;
+const confirmed = (r) => !stale(r) && !r.error && r.health !== "unconfirmed" && Boolean(r.fetched_at);
 
 let snap = null;
 let receivedAt = 0;
 let filter = "all";
 let connectionLost = false;
+let sessionChanged = false;
+let loadSequence = 0;
 let knownEvents = null;
 let refreshState = "idle";
 const open = new Set();
@@ -62,7 +69,7 @@ function icon(name, cls) {
 }
 
 const state = (kind, label) => el("span", { class: `state ${kind}` }, icon(kind), label);
-const link = (url, text) => (/^https?:\/\//.test(url || "") ? el("a", { href: url, target: "_blank", rel: "noopener noreferrer" }, text) : text);
+const link = (url, text, id) => (/^https?:\/\//.test(url || "") ? el("a", { id: encodeURIComponent(id), href: url, target: "_blank", rel: "noopener noreferrer" }, text) : text);
 
 // 정적 데모는 만든 시각에 멈춰 있어야 하므로 실제 시계를 쓰지 않는다.
 function now() {
@@ -126,15 +133,15 @@ function renderHeadline() {
       items.push([w.latest.completed_at, el("li", {},
         el("div", {}, el("button", { type: "button", id: `go-${r.key}-${w.id}`, onclick: () => reveal(r.key) }, r.name), el("p", { class: "sub" }, `${w.name} #${w.latest.number}`)),
         el("div", { class: "cause" }, causes(w.latest).slice(0, 3).map((c) => el("p", {}, el("b", {}, c))), el("p", { class: "sub" }, w.latest.title)),
-        el("time", { datetime: w.latest.completed_at }, link(w.latest.url, t("incident.failed", { ago: ago(w.latest.completed_at) }))))]);
+        el("time", { datetime: w.latest.completed_at }, link(w.latest.url, t("incident.failed", { ago: ago(w.latest.completed_at) }), `incident-run-${r.key}-${w.latest.id}`)))]);
     }
   }
   for (const r of repos) {
-    for (const d of r.deployments.filter((x) => x.state === "failure" || x.state === "error")) {
+    for (const d of r.deployments.filter(deployFailed)) {
       items.push([d.updated_at, el("li", {},
         el("div", {}, el("button", { type: "button", id: `go-${r.key}-d${d.id}`, onclick: () => reveal(r.key) }, r.name), el("p", { class: "sub" }, t("incident.deploy"))),
         el("div", { class: "cause" }, el("p", {}, el("b", {}, t("incident.deployState", { env: d.environment, state: label("deploy", d.state) }))), el("p", { class: "sub" }, d.ref)),
-        el("time", { datetime: d.updated_at }, link(d.url, t("incident.failed", { ago: ago(d.updated_at) }))))]);
+        el("time", { datetime: d.updated_at }, link(d.url, t("incident.failed", { ago: ago(d.updated_at) }), `incident-deploy-${r.key}-${d.id}`)))]);
     }
   }
   items.sort((a, b) => Date.parse(b[0]) - Date.parse(a[0]));
@@ -187,7 +194,7 @@ function deployState(d) {
 
 function repoState(r) {
   // 이전 데이터의 "정상"은 지금도 정상이라는 뜻이 아니므로 초록색으로 표시하지 않는다.
-  if (r.stale && r.health === "passing") return state("unconfirmed", t("row.wasPassing"));
+  if (stale(r) && r.health === "passing") return state("unconfirmed", t("row.wasPassing"));
   // 실행은 있지만 취소 등으로 성공이나 실패가 정해지지 않은 경우를 "기록 없음"과 구분한다.
   if (r.health === "unknown" && r.runs.length) return state("unknown", t("detail.noConclusive"));
   return state(r.health, label("health", r.health));
@@ -202,7 +209,7 @@ function repoRow(r) {
     el("button", { type: "button", class: "row", id: `row-${r.key}`, "aria-expanded": String(isOpen), onclick: () => { if (!open.delete(r.key)) open.add(r.key); render(); } },
       el("span", { class: "who" },
         el("span", { class: "name" }, el("span", { class: "owner" }, `${r.owner}/`), r.name),
-        el("span", { class: "meta" }, repoState(r), r.running && state("active", t("run.running")), r.branch && el("span", {}, r.branch), r.visibility === "private" && el("span", { class: "tag" }, t("row.private")), r.stale && el("span", { class: "tag" }, t("row.stale")))),
+        el("span", { class: "meta" }, repoState(r), r.running && state("active", t("run.running")), r.branch && el("span", {}, r.branch), r.visibility === "private" && el("span", { class: "tag" }, t("row.private")), stale(r) && el("span", { class: "tag" }, t("row.stale")))),
       strip(r),
       el("span", {}, el("span", { class: "figure" }, percent(r.success_rate)), el("small", {}, t("row.successRate"))),
       el("span", {}, el("span", { class: "figure" }, r.median_duration_sec === null ? "–" : roughly(r.median_duration_sec)), el("small", {}, t("row.duration"))),
@@ -233,7 +240,7 @@ function detail(r) {
         const kind = { success: "passing", failure: "failing", active: "active", neutral: "unknown" }[outcome(run)];
         return el("tr", {},
           el("td", { class: "nowrap" }, state(kind, runLabel(run))),
-          el("td", { class: "nowrap" }, link(run.url, `${run.workflow} #${run.number}`), run.attempt > 1 && ` (${t("detail.attempt", { n: run.attempt })})`),
+          el("td", { class: "nowrap" }, link(run.url, `${run.workflow} #${run.number}`, `run-${r.key}-${run.id}`), run.attempt > 1 && ` (${t("detail.attempt", { n: run.attempt })})`),
           el("td", {}, run.title, el("div", { class: "meta" }, `${run.actor} ${run.sha.slice(0, 7)}`), outcome(run) === "failure" && causes(run).map((c) => el("div", { class: "steps" }, c))),
           el("td", { class: "num" }, duration(runSeconds(run))),
           el("td", { class: "num" }, ago(run.started_at)));
@@ -247,15 +254,15 @@ function detail(r) {
     parts.push(el("section", {}, el("h3", {}, t("detail.deploys")), el("div", { class: "scroll" }, el("table", {},
       head(t("col.environment"), t("col.status"), t("col.version"), t("col.source"), t("col.actor"), [t("col.updated")]),
       el("tbody", {}, r.deployments.map((d) => el("tr", {},
-        el("td", {}, link(d.url, d.environment)), el("td", {}, deployState(d), d.detail && el("div", { class: "meta" }, message(d.detail))),
+        el("td", {}, link(d.url, d.environment, `deploy-${r.key}-${d.id}`)), el("td", {}, deployState(d), d.detail && el("div", { class: "meta" }, message(d.detail))),
         el("td", {}, d.sha ? `${d.ref} (${d.sha.slice(0, 7)})` : "–"), el("td", {}, d.source === "actions" ? t("detail.viaActions") : t("detail.viaGitHub")), el("td", {}, d.creator || "–"), el("td", { class: "num" }, d.sha ? ago(d.updated_at) : "–"))))))));
   }
-  if (r.url) parts.push(el("p", {}, link(r.url, t("detail.openRepo"))));
+  if (r.url) parts.push(el("p", {}, link(r.url, t("detail.openRepo"), `repo-${r.key}`)));
   if (!parts.length) parts.push(el("p", { class: "none" }, t("detail.empty")));
   return el("div", { class: "detail" }, parts);
 }
 
-const severity = (r) => ({ failing: 0, error: 1, unconfirmed: 2, passing: r.stale ? 2 : 3, unknown: 4 })[r.health] * 2 + (r.running ? 0 : 1);
+const severity = (r) => ({ failing: 0, error: 1, unconfirmed: 2, passing: stale(r) ? 2 : 3, unknown: 4 })[r.health] * 2 + (r.running ? 0 : 1);
 
 function renderBoard() {
   $("filters").replaceChildren(...FILTERS.map(([id, test]) => el("button", { type: "button", id: `f-${id}`, "aria-pressed": String(filter === id), onclick: () => { filter = id; render(); } }, t(`filter.${id}`, { n: snap.repos.filter(test).length }))));
@@ -273,14 +280,15 @@ function renderEvents() {
   $("events").replaceChildren(...(snap.events.length ? snap.events.slice(0, 20).map((e) => {
     const [kind, title, where] = eventText(e);
     const jobs = (e.failed_jobs || []).map((j) => [j.name, ...j.failed_steps.map((s) => s.name)].join(" > "));
-    return el("li", {}, el("p", {}, state(kind, title), " ", link(e.url, e.repo.split("/")[1])), el("p", {}, `${where}, ${ago(e.occurred_at)}`), jobs.map((j) => el("p", {}, j)));
+    return el("li", {}, el("p", {}, state(kind, title), " ", link(e.url, e.repo.split("/")[1], `event-${e.id}`)), el("p", {}, `${where}, ${ago(e.occurred_at)}`), jobs.map((j) => el("p", {}, j)));
   }) : [el("li", {}, t("events.empty"))]));
 }
 
 function renderNotices() {
   const list = [];
   const add = (text, bad) => list.push(el("p", { class: `notice${bad ? " bad" : ""}` }, text));
-  if (connectionLost) add(snap ? t("notice.lost") : t("notice.loadFailed"), true);
+  if (sessionChanged) add(t("notice.sessionChanged"), true);
+  else if (connectionLost) add(snap ? t("notice.lost") : t("notice.loadFailed"), true);
   if (snap) {
     if (snap.demo) add(snap.static ? t("notice.demoStatic") : t("notice.demo"));
     if (snap.paused_until) add(t("notice.paused", { time: new Date(snap.paused_until).toLocaleTimeString(prefs.lang) }), true);
@@ -304,10 +312,10 @@ function renderHeader() {
   const interval = t("header.interval", { interval: duration(snap.poll_interval_sec) });
   const quota = snap.rate_limit && t("header.quota", { remaining: number(snap.rate_limit.remaining), limit: number(snap.rate_limit.limit) });
   $("updated").replaceChildren(...(snap.static ? [] : [interval, quota].filter(Boolean).map((x) => el("span", {}, x))));
-  $("refresh").hidden = snap.static;
+  $("refresh").hidden = isStatic || sessionChanged;
   $("refresh").disabled = refreshState !== "idle";
   $("refresh").textContent = t(`refresh.${refreshState}`);
-  $("notify").hidden = snap.static || !("Notification" in window) || Notification.permission !== "default";
+  $("notify").hidden = isStatic || sessionChanged || !("Notification" in window) || Notification.permission !== "default";
 }
 
 function render() {
@@ -333,40 +341,74 @@ function announce() {
   if (!("Notification" in window) || Notification.permission !== "granted") return;
   for (const e of fresh.slice(0, 5)) {
     const [, title, where] = eventText(e);
-    new Notification(`${title}: ${e.repo}`, { body: where, tag: e.id });
+    try {
+      new Notification(`${title}: ${e.repo}`, { body: where, tag: e.id });
+    } catch {
+      return; // 알림 생성을 지원하지 않는 브라우저에서도 상태 조회는 계속한다.
+    }
   }
 }
 
-async function load() {
-  try {
-    const res = await fetch("api/snapshot.json", { cache: "no-store" });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    snap = await res.json();
-    receivedAt = performance.now();
-    connectionLost = false;
-    announce();
-  } catch (err) {
-    console.error(err);
-    connectionLost = true;
-  }
+// 첫 응답도 모드의 근거로 쓰지 않는다. 정적 내보내기만 실행 ID 없이 읽을 수 있다.
+class SessionChanged extends Error {}
+
+async function request(path, method = "GET") {
+  if (isStatic && method === "GET") return fetch(`api/${path}`, { cache: "no-store" });
+  if (!session || (mode !== "demo" && mode !== "private")) throw new SessionChanged();
+  const headers = { "X-GHCM-Session": session };
+  if (method === "POST") headers["X-GHCM-Request"] = "1";
+  const res = await fetch(`api/${mode}/${path}`, { method, headers, cache: "no-store" });
+  if (res.status === 409) throw new SessionChanged();
+  if ((res.ok || res.status === 429) && res.headers.get("X-GHCM-Session") !== session) throw new SessionChanged();
+  return res;
+}
+
+function disconnected(err) {
+  connectionLost = true;
+  if (err instanceof SessionChanged) sessionChanged = true;
   render();
 }
 
+async function load() {
+  if (sessionChanged) return;
+  const sequence = ++loadSequence;
+  let next;
+  try {
+    const res = await request("snapshot.json");
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    next = await res.json();
+    if (next.demo !== isDemo || next.static !== isStatic) throw new SessionChanged();
+  } catch (err) {
+    if (sequence === loadSequence) disconnected(err);
+    return;
+  }
+  if (sequence !== loadSequence) return;
+  snap = next;
+  receivedAt = performance.now();
+  connectionLost = false;
+  render();
+  announce();
+}
+
 async function loop() {
-  await load();
-  if (!snap?.static) setTimeout(loop, snap?.demo ? DEMO_POLL_MS : LIVE_POLL_MS);
+  if (refreshState === "idle") await load();
+  if (!isStatic && !sessionChanged) setTimeout(loop, mode === "demo" ? DEMO_POLL_MS : LIVE_POLL_MS);
 }
 
 $("refresh").addEventListener("click", async () => {
+  if (!snap || isStatic || sessionChanged) return;
+  ++loadSequence; // 수동 조회 직전에 시작한 자동 조회의 결과는 버린다.
   const show = (next) => { refreshState = next; renderHeader(); };
   show("busy");
   try {
-    const res = await fetch("api/refresh", { method: "POST", headers: { "X-GHCM-Request": "1" } });
-    if (!res.ok) show("recent");
-  } catch {
+    const res = await request("refresh", "POST");
+    if (res.status === 429) show("recent");
+    else if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  } catch (err) {
     show("failed");
+    disconnected(err);
   }
-  setTimeout(() => { refreshState = "idle"; load(); }, 3000);
+  if (!sessionChanged) setTimeout(() => { refreshState = "idle"; load(); }, 3000);
 });
 for (const button of document.querySelectorAll("[data-lang]")) {
   button.addEventListener("click", () => { prefs.setLang(button.dataset.lang); render(); });
