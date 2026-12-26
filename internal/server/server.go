@@ -2,10 +2,13 @@
 package server
 
 import (
+	"bytes"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"net"
 	"net/http"
 
@@ -25,16 +28,52 @@ type Options struct {
 }
 
 func New(b Backend, opt Options) http.Handler {
+	// 첫 조회 전에 서버가 바뀌어도 탭의 모드와 실행 ID는 처음 받은 HTML로 고정한다.
+	mode := "private"
+	if b.Snapshot().Demo {
+		mode = "demo"
+	}
+	session := rand.Text()
+	index, err := fs.ReadFile(web.Files(), "index.html")
+	if err != nil {
+		panic(err) // 내장 파일 누락
+	}
+	attrs := fmt.Sprintf(`data-mode="%s" data-session="%s"`, mode, session)
+	index = bytes.Replace(index, []byte(`data-mode="static"`), []byte(attrs), 1)
 	app := http.NewServeMux()
-	app.Handle("GET /", http.FileServerFS(web.Files()))
-	app.HandleFunc("GET /api/snapshot.json", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		_ = json.NewEncoder(w).Encode(b.Snapshot())
+	app.HandleFunc("GET /{$}", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write(index)
 	})
-	app.HandleFunc("POST /api/refresh", func(w http.ResponseWriter, r *http.Request) {
+	app.Handle("GET /", http.FileServerFS(web.Files()))
+	// 구버전 탭과 정적 데모가 쓰는 /api/snapshot.json에는 개인용 데이터를 보내지 않는다.
+	checkSession := func(w http.ResponseWriter, r *http.Request) bool {
+		if r.PathValue("mode") != mode || r.Header.Get("X-GHCM-Session") != session {
+			w.WriteHeader(http.StatusConflict)
+			return false
+		}
+		w.Header().Set("X-GHCM-Session", session)
+		return true
+	}
+	app.HandleFunc("GET /api/{mode}/snapshot.json", func(w http.ResponseWriter, r *http.Request) {
+		if !checkSession(w, r) {
+			return
+		}
+		snap := b.Snapshot()
+		if snap.Demo != (mode == "demo") || snap.Static {
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_ = json.NewEncoder(w).Encode(snap)
+	})
+	app.HandleFunc("POST /api/{mode}/refresh", func(w http.ResponseWriter, r *http.Request) {
 		// 사용자 지정 헤더는 다른 출처에서 CORS 허가 없이 보낼 수 없다.
 		if r.Header.Get("X-GHCM-Request") == "" {
 			http.Error(w, "허용하지 않는 요청", http.StatusForbidden)
+			return
+		}
+		if !checkSession(w, r) {
 			return
 		}
 		if !b.Refresh() {

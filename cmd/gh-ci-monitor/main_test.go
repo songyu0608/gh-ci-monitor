@@ -127,7 +127,7 @@ func api(t *testing.T, conclusion string) string {
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/repos/a/b":
-			fmt.Fprint(w, `{"full_name":"a/b","default_branch":"main"}`)
+			fmt.Fprint(w, `{"full_name":"a/b","default_branch":"main","private":false}`)
 		case "/repos/a/b/actions/workflows":
 			fmt.Fprint(w, `{"total_count":1,"workflows":[{"id":1,"state":"active"}]}`)
 		case "/repos/a/b/actions/runs":

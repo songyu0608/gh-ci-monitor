@@ -224,14 +224,18 @@ func (c *Client) Fetch(ctx context.Context, ref model.RepoRef) (model.RepoData, 
 	root := "/repos/" + url.PathEscape(ref.Owner) + "/" + url.PathEscape(ref.Name)
 	var info struct {
 		FullName      string `json:"full_name"`
-		Private       bool   `json:"private"`
+		Private       *bool  `json:"private"`
 		DefaultBranch string `json:"default_branch"`
 		URL           string `json:"html_url"`
 	}
 	if err := c.get(ctx, root, &info); err != nil {
 		return model.RepoData{}, err
 	}
-	data := model.RepoData{Ref: ref, Private: info.Private, URL: safeURL(info.URL), Branch: ref.Branch}
+	// 누락과 null을 공개(false)로 해석하면 guard와 대기 중인 알림의 보호가 풀린다.
+	if info.Private == nil {
+		return model.RepoData{}, model.NewProblem(model.MsgBadResponse, "private")
+	}
+	data := model.RepoData{Ref: ref, Private: *info.Private, URL: safeURL(info.URL), Branch: ref.Branch}
 	if data.Branch == "" {
 		data.Branch = info.DefaultBranch
 	}

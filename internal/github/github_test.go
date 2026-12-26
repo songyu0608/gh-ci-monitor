@@ -122,6 +122,28 @@ func TestFetchWithoutTokenSendsNoAuthorization(t *testing.T) {
 	}
 }
 
+func TestFetchRequiresExplicitVisibility(t *testing.T) {
+	for _, body := range []string{`{}`, `{"private":null}`, `{"private":"false"}`} {
+		t.Run(body, func(t *testing.T) {
+			f := newFake(t)
+			f.bodies["/repos/octo/app"] = body
+			c := New(f.URL, secret.Value{})
+			data, err := c.Fetch(t.Context(), ref)
+			if err == nil {
+				t.Fatalf("공개 여부를 확인하지 못했는데 조회 성공: %s", model.VisibilityOf(data.Private))
+			}
+			if model.MessageOf(err).Code != model.MsgBadResponse || len(f.total) != 1 {
+				t.Fatalf("잘못된 응답에서 조회를 멈춰야 한다: %v, %v", err, f.total)
+			}
+		})
+	}
+	f := newFake(t)
+	f.bodies["/repos/octo/app"] = `{"private":false}`
+	if fetch(t, New(f.URL, secret.Value{})).Private {
+		t.Error("명시적인 false는 공개다")
+	}
+}
+
 func TestFetchExcludesUnrelatedRuns(t *testing.T) {
 	f := newFake(t)
 	pr := strings.Replace(runJSON(3, 1, "completed", "failure", ""), `"event":"push"`, `"event":"pull_request"`, 1)

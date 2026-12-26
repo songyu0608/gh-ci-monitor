@@ -16,6 +16,7 @@ type object = map[string]any
 //	1 → 2: 처리한 실행이 목록에서 시각이 있는 표로, 배포 ID가 숫자에서 문자열로 바뀜
 //	2 → 3: 오류 문구가 문자열에서 메시지 코드로 바뀜
 //	3 → 4: private(참/거짓)이 visibility(공개, 비공개, 모름)로 바뀜
+//	4 → 5: 미전송 알림에 감지 시점의 저장소 전체 공개 판정과 상세 전송 설정을 기록
 func migrate(b []byte, now time.Time) (persisted, error) {
 	var st persisted
 	var raw object
@@ -44,7 +45,7 @@ func migrate(b []byte, now time.Time) (persisted, error) {
 		}
 	}
 	for _, v := range repos {
-		if r, ok := v.(object); ok && version < stateVersion {
+		if r, ok := v.(object); ok && version < 4 {
 			upgradeRepo(r)
 		}
 	}
@@ -53,7 +54,17 @@ func migrate(b []byte, now time.Time) (persisted, error) {
 	if b, err = json.Marshal(raw); err != nil {
 		return st, err
 	}
-	return st, json.Unmarshal(b, &st)
+	if err := json.Unmarshal(b, &st); err != nil {
+		return st, err
+	}
+	if version < 5 {
+		// 최근 조회 상태로는 과거 이벤트의 감지 당시 공개 여부나 동의를 복원할 수 없다.
+		for i := range st.Pending {
+			st.Pending[i].PublicAtDetection = false
+			st.Pending[i].PrivateDetailsAtDetection = false
+		}
+	}
+	return st, nil
 }
 
 func upgradeAlerts(v any, now time.Time) {
