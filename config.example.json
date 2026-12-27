@@ -1,0 +1,13 @@
+{
+  "listen": "127.0.0.1:8080",
+  "poll_interval": "60s",
+  "history": 50,
+  "repositories": [
+    { "name": "OWNER/REPOSITORY" },
+    { "name": "OWNER/ANOTHER-REPOSITORY", "branch": "release" }
+  ],
+  "notify": {
+    "recovery": true,
+    "deploy_failure": true
+  }
+}
