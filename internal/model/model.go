@@ -3,6 +3,7 @@
 package model
 
 import (
+	"regexp"
 	"strings"
 	"time"
 )
@@ -61,6 +62,17 @@ type RepoRef struct {
 	Owner  string `json:"owner"`
 	Name   string `json:"name"`
 	Branch string `json:"branch,omitempty"`
+}
+
+var repoName = regexp.MustCompile(`^([A-Za-z0-9][A-Za-z0-9_-]*)/([A-Za-z0-9._-]+)$`)
+
+// ParseRepoName은 설정과 GitHub 응답의 소유자/저장소 이름을 같은 기준으로 확인한다.
+func ParseRepoName(name string) (RepoRef, bool) {
+	m := repoName.FindStringSubmatch(name)
+	if m == nil || m[2] == "." || m[2] == ".." {
+		return RepoRef{}, false
+	}
+	return RepoRef{Owner: m[1], Name: m[2]}, true
 }
 
 func (r RepoRef) FullName() string { return r.Owner + "/" + r.Name }
@@ -181,9 +193,16 @@ type WorkflowRef struct {
 	Name string // 워크플로 목록 자체를 조회하지 못했으면 비어 있다
 }
 
+// RepoIdentity는 설정한 이름과 별개로 GitHub가 확인한 저장소의 ID와 정규 이름이다.
+type RepoIdentity struct {
+	ID       int64  `json:"id"`
+	FullName string `json:"full_name"`
+}
+
 // RepoData는 Source가 저장소 하나에 대해 돌려주는 원본 데이터다. Runs는 최신순이다.
 type RepoData struct {
 	Ref              RepoRef
+	Identity         RepoIdentity
 	Private          bool
 	Branch           string // 실제로 조회한 브랜치
 	URL              string

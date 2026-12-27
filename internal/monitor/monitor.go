@@ -150,14 +150,14 @@ func (m *Monitor) Poll(ctx context.Context) {
 	m.mu.RLock()
 	paused := now.Before(m.paused)
 	m.mu.RUnlock()
-	confirmed := map[string]bool{} // 조회를 건너뛴 주기에는 공개로 확인된 저장소가 없다
+	var confirmed map[string]model.RepoIdentity // 조회를 건너뛴 주기에는 공개로 확인된 저장소가 없다
 	if !paused {
 		results := m.fetchAll(ctx)
 		if ctx.Err() != nil {
 			return // 종료 중에 끊긴 조회를 오류로 기록하지 않는다
 		}
-		m.apply(results, now)
 		confirmed = m.confirmedPublic(results)
+		m.apply(results, now, confirmed)
 		m.save() // 전송 도중 종료되어도 알림을 잃지 않도록 먼저 저장한다
 	}
 	if m.deliver(ctx, now, confirmed) {
@@ -189,7 +189,7 @@ func (m *Monitor) fetchAll(ctx context.Context) []result {
 	return results
 }
 
-func (m *Monitor) apply(results []result, now time.Time) {
+func (m *Monitor) apply(results []result, now time.Time, confirmed map[string]model.RepoIdentity) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.lastPoll = now
@@ -212,7 +212,12 @@ func (m *Monitor) apply(results []result, now time.Time) {
 		}
 		next, events := alert.Detect(m.st.Alerts[key], res.data, now)
 		m.st.Alerts[key] = next
-		m.st.Repos[key] = report.Build(res.data, m.opt.Window, now)
+		status := report.Build(res.data, m.opt.Window, now)
+		publicRepo, ok := confirmed[strings.ToLower(m.opt.Refs[i].FullName())]
+		if !ok && !m.opt.Demo && !res.data.Private {
+			status.Visibility = model.VisibilityUnknown
+		}
+		m.st.Repos[key] = status
 		for _, e := range events {
 			m.st.Events = append(m.st.Events, e)
 			m.opt.Logger.Info("이벤트 감지", "종류", e.Kind, "대상", e.RepoKey)
@@ -220,7 +225,11 @@ func (m *Monitor) apply(results []result, now time.Time) {
 				continue
 			}
 			for _, n := range m.opt.Notifiers {
-				m.st.Pending = append(m.st.Pending, delivery{n.Name(), e})
+				m.st.Pending = append(m.st.Pending, delivery{
+					Channel: n.Name(), Event: e,
+					PublicRepoAtDetection:     publicRepo,
+					PrivateDetailsAtDetection: m.opt.PrivateDetails,
+				})
 			}
 		}
 	}
@@ -230,10 +239,10 @@ func (m *Monitor) apply(results []result, now time.Time) {
 	}
 }
 
-// deliver는 대기 중인 알림을 보낸다. 이번 주기에 공개로 확인된 저장소가 아니면 상세 내용을 뺀다.
+// deliver는 감지 때와 전송 때 모두 공개로 확인됐거나, 두 시점 모두 상세 전송을 허용한 경우에만 상세를 보낸다.
 // 실패한 알림은 다음 조회 때 다시 시도하고 24시간이 지나면 버린다.
 // 대기 목록이 바뀌었으면 true를 돌려준다.
-func (m *Monitor) deliver(ctx context.Context, now time.Time, confirmed map[string]bool) bool {
+func (m *Monitor) deliver(ctx context.Context, now time.Time, confirmed map[string]model.RepoIdentity) bool {
 	m.mu.RLock()
 	pending := slices.Clone(m.st.Pending)
 	m.mu.RUnlock()
@@ -256,7 +265,10 @@ func (m *Monitor) deliver(ctx context.Context, now time.Time, confirmed map[stri
 			continue
 		}
 		e := d.Event
-		if !m.opt.PrivateDetails && (e.Private || !confirmed[strings.ToLower(e.Repo)]) {
+		repo, confirmedNow := confirmed[strings.ToLower(e.Repo)]
+		public := confirmedNow && !e.Private && repo == d.PublicRepoAtDetection
+		allowPrivate := d.PrivateDetailsAtDetection && m.opt.PrivateDetails
+		if !public && !allowPrivate {
 			e = notify.Redact(e)
 		}
 		if err := n.Send(ctx, e); err != nil {
@@ -271,17 +283,39 @@ func (m *Monitor) deliver(ctx context.Context, now time.Time, confirmed map[stri
 	return len(left) != len(pending)
 }
 
-// confirmedPublic은 방금 받은 응답으로 공개가 확인된 저장소를 고른다.
-// 저장된 상태가 아니라 이번 조회 결과만 보므로, 조회 실패나 한도 초과로 확인하지 못한 저장소는 들어가지 않는다.
-// 같은 저장소를 브랜치별로 등록했다면 모두 공개로 확인되어야 한다.
-func (m *Monitor) confirmedPublic(results []result) map[string]bool {
-	out := map[string]bool{}
+// confirmedPublic은 이번 조회에서 모든 브랜치와 이전 이름까지 공개로 확인된 저장소만 돌려준다.
+// 이름 하나에 ID가 여럿이거나, ID 하나에 정규 이름이 여럿이면 관련된 판정을 모두 보류한다.
+func (m *Monitor) confirmedPublic(results []result) map[string]model.RepoIdentity {
+	byName := map[string]model.RepoIdentity{}
+	byID := map[int64]string{}
+	denied := map[int64]bool{}
 	for i, res := range results {
-		full := strings.ToLower(m.opt.Refs[i].FullName())
-		before, seen := out[full]
-		out[full] = res.err == nil && !res.data.Private && (before || !seen)
+		repo := res.data.Identity
+		if _, ok := model.ParseRepoName(repo.FullName); repo.ID <= 0 || !ok {
+			// 404 등으로 식별자가 없으면 어느 저장소의 옛 이름인지 알 수 없다.
+			return nil
+		}
+		repo.FullName = strings.ToLower(repo.FullName)
+		if res.err != nil || res.data.Private {
+			denied[repo.ID] = true
+		}
+		if prev, ok := byID[repo.ID]; ok && prev != repo.FullName {
+			denied[repo.ID] = true
+		}
+		byID[repo.ID] = repo.FullName
+		for _, name := range []string{strings.ToLower(m.opt.Refs[i].FullName()), repo.FullName} {
+			if prev, ok := byName[name]; ok && prev.ID != repo.ID {
+				denied[prev.ID], denied[repo.ID] = true, true
+			}
+			byName[name] = repo
+		}
 	}
-	return out
+	for name, repo := range byName {
+		if denied[repo.ID] {
+			delete(byName, name)
+		}
+	}
+	return byName
 }
 
 func (m *Monitor) save() {

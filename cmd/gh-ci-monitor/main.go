@@ -431,7 +431,7 @@ func (a app) demoMonitor() (*monitor.Monitor, *demo.Source, error) {
 
 func (a app) demo(args []string) (int, error) {
 	var addr string
-	if err := a.parse("demo", args, func(f *flag.FlagSet) { f.StringVar(&addr, "listen", "127.0.0.1:8080", "대시보드 주소") }); err != nil {
+	if err := a.parse("demo", args, func(f *flag.FlagSet) { f.StringVar(&addr, "listen", "127.0.0.1:8090", "대시보드 주소") }); err != nil {
 		return 2, err
 	}
 	m, src, err := a.demoMonitor()

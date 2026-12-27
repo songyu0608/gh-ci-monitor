@@ -31,7 +31,7 @@ type fake struct {
 func newFake(t *testing.T) *fake {
 	f := &fake{status: map[string]int{}, header: map[string]http.Header{}, hits: map[string]int{}, total: map[string]int{}, query: map[string]string{}}
 	f.bodies = map[string]string{
-		"/repos/octo/app":                   `{"full_name":"octo/app","private":true,"default_branch":"main","html_url":"https://github.com/octo/app"}`,
+		"/repos/octo/app":                   `{"id":7034,"full_name":"octo/app","private":true,"default_branch":"main","html_url":"https://github.com/octo/app"}`,
 		"/repos/octo/app/actions/workflows": `{"total_count":2,"workflows":[{"id":1,"name":"CI","path":".github/workflows/ci.yml","state":"active"},{"id":2,"name":"Old","path":".github/workflows/old.yml","state":"disabled_manually"}]}`,
 		"/repos/octo/app/actions/runs":      `{"workflow_runs":[]}`,
 		"/repos/octo/app/deployments":       `[]`,
@@ -119,6 +119,69 @@ func TestFetchWithoutTokenSendsNoAuthorization(t *testing.T) {
 	fetch(t, New(f.URL, secret.Value{}))
 	if f.auth[0] != "" {
 		t.Errorf("auth=%q", f.auth[0])
+	}
+}
+
+func TestFetchRequiresExplicitVisibility(t *testing.T) {
+	for _, body := range []string{`{}`, `{"private":null}`, `{"private":"false"}`} {
+		t.Run(body, func(t *testing.T) {
+			f := newFake(t)
+			f.bodies["/repos/octo/app"] = body
+			c := New(f.URL, secret.Value{})
+			data, err := c.Fetch(t.Context(), ref)
+			if err == nil {
+				t.Fatalf("공개 여부를 확인하지 못했는데 조회 성공: %s", model.VisibilityOf(data.Private))
+			}
+			if model.MessageOf(err).Code != model.MsgBadResponse || len(f.total) != 1 {
+				t.Fatalf("잘못된 응답에서 조회를 멈춰야 한다: %v, %v", err, f.total)
+			}
+		})
+	}
+	f := newFake(t)
+	f.bodies["/repos/octo/app"] = `{"id":7034,"full_name":"octo/app","private":false}`
+	if fetch(t, New(f.URL, secret.Value{})).Private {
+		t.Error("명시적인 false는 공개다")
+	}
+}
+
+func TestRedirectedRepoVisibility(t *testing.T) {
+	const root = "/repos/octo/app"
+	const target = "/repositories/7034"
+	for name, tc := range map[string]struct {
+		fields        string
+		private, fail bool
+	}{
+		"공개":         {`"private":false,"visibility":"public"`, false, false},
+		"비공개":        {`"private":true,"visibility":"public"`, true, false},
+		"private 충돌": {`"private":false,"visibility":"private"`, true, false},
+		"internal":   {`"private":false,"visibility":"internal"`, true, false},
+		"미확인":        {`"private":false,"visibility":null`, true, false},
+		"누락":         {`"visibility":"public"`, false, true},
+		"null":       {`"private":null`, false, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFake(t)
+			f.status[root] = http.StatusMovedPermanently
+			f.header[root] = http.Header{"Location": {target}}
+			f.bodies[target] = `{"id":7034,"full_name":"Octo/New",` + tc.fields + `}`
+			c := New(f.URL, secret.Value{})
+			d, err := c.Fetch(t.Context(), ref)
+			if (err != nil) != tc.fail || d.Private != tc.private || d.Identity.ID != 7034 || d.Identity.FullName != "Octo/New" {
+				t.Errorf("identity=%+v private=%v err=%v", d.Identity, d.Private, err)
+			}
+		})
+	}
+}
+
+func TestRedirectRejectsConflictingIdentity(t *testing.T) {
+	for _, target := range []string{"/repositories/7034", "/repos/octo/new"} {
+		f := newFake(t)
+		f.status["/repos/octo/app"] = http.StatusMovedPermanently
+		f.header["/repos/octo/app"] = http.Header{"Location": {target}}
+		f.bodies[target] = `{"id":8034,"full_name":"other/app","private":false}`
+		if _, err := New(f.URL, secret.Value{}).Fetch(t.Context(), ref); err == nil {
+			t.Errorf("이동 대상 %s와 다른 저장소의 응답을 허용함", target)
+		}
 	}
 }
 

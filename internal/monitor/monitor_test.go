@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync"
@@ -35,13 +36,15 @@ func (s *source) Fetch(_ context.Context, ref model.RepoRef) (model.RepoData, er
 func (s *source) RateLimit() *model.RateLimit { return nil }
 
 type recorder struct {
-	name string
-	err  error
-	got  []model.Event
+	name      string
+	err       error
+	got       []model.Event
+	attempted []model.Event
 }
 
 func (r *recorder) Name() string { return r.name }
 func (r *recorder) Send(_ context.Context, e model.Event) error {
+	r.attempted = append(r.attempted, e)
 	if r.err != nil {
 		return r.err
 	}
@@ -51,9 +54,11 @@ func (r *recorder) Send(_ context.Context, e model.Event) error {
 
 var app = model.RepoRef{Owner: "octo", Name: "app"}
 
+var appIdentity = model.RepoIdentity{ID: 7034, FullName: "octo/app"}
+
 func appData(id int64, conclusion string) model.RepoData {
 	at := t0.Add(-time.Hour + time.Duration(id)*time.Minute)
-	return model.RepoData{Ref: app, Branch: "main", Private: true, Runs: []model.Run{{ID: id, Number: int(id), Attempt: 1, WorkflowID: 1, Workflow: "CI", Status: "completed", Conclusion: conclusion, CreatedAt: at, StartedAt: at, CompletedAt: at.Add(time.Minute)}}}
+	return model.RepoData{Ref: app, Identity: appIdentity, Branch: "main", Private: true, Runs: []model.Run{{ID: id, Number: int(id), Attempt: 1, WorkflowID: 1, Workflow: "CI", Status: "completed", Conclusion: conclusion, CreatedAt: at, StartedAt: at, CompletedAt: at.Add(time.Minute)}}}
 }
 
 func opts(s *source, path string, ns ...notify.Notifier) Options {
@@ -394,7 +399,7 @@ func TestEventIsRedactedWhenAnotherBranchEntryIsPrivate(t *testing.T) {
 	pub := appData(1, "success")
 	pub.Private = false
 	s, r := newSource(pub), &recorder{name: "A"}
-	s.data[rel.Key()] = model.RepoData{Ref: rel, Private: true}
+	s.data[rel.Key()] = model.RepoData{Identity: appIdentity, Ref: rel, Private: true}
 	o := opts(s, "", r)
 	o.Refs = append(o.Refs, rel)
 	m := mustNew(t, o)
@@ -405,6 +410,135 @@ func TestEventIsRedactedWhenAnotherBranchEntryIsPrivate(t *testing.T) {
 	m.Poll(context.Background())
 	if len(r.got) != 1 || r.got[0].Repo == "octo/app" {
 		t.Errorf("sent=%+v", r.got)
+	}
+}
+
+func TestAliasPrivacyAcrossRestart(t *testing.T) {
+	old := model.RepoRef{Owner: "legacy", Name: "old", Branch: "release"}
+	public := model.RepoIdentity{ID: 7034, FullName: "Octo/App"}
+	renamed := model.RepoIdentity{ID: 7034, FullName: "octo/new"}
+	reused := model.RepoIdentity{ID: 8034, FullName: "octo/app"}
+	for name, tc := range map[string]struct {
+		alias                model.RepoIdentity
+		private              bool
+		err                  error
+		now                  model.RepoIdentity
+		wantFirst, wantRetry bool
+	}{
+		"모두 공개":        {alias: public, now: public, wantFirst: true, wantRetry: true},
+		"이전 이름 비공개":    {alias: public, private: true, now: public},
+		"이전 이름 공개 미확인": {alias: public, err: errors.New("private"), now: public},
+		"이전 이름 404":    {err: errors.New("404"), now: public},
+		"ID 충돌":        {alias: reused, now: public},
+		"정규 이름 충돌":     {alias: renamed, now: public},
+		"ID 누락":        {alias: model.RepoIdentity{FullName: "octo/app"}, now: public},
+		"정규 이름 오류":     {alias: model.RepoIdentity{ID: 7034, FullName: "octo/.."}, now: public},
+		"재시작 후 이름 변경":  {alias: public, now: renamed, wantFirst: true},
+		"재시작 후 이름 재사용": {alias: public, now: reused, wantFirst: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newSource(model.RepoData{Ref: app, Identity: appIdentity})
+			s.data[old.Key()] = model.RepoData{Ref: old, Identity: tc.alias, Private: tc.private}
+			s.errs[old.Key()] = tc.err
+			r := &recorder{name: "Webhook", err: errors.New("503")}
+			o := opts(s, filepath.Join(t.TempDir(), "state.json"), r)
+			o.Refs = append(o.Refs, old)
+			m := mustNew(t, o)
+			m.Poll(t.Context())
+			bad := appData(2, "failure")
+			bad.Private, bad.Runs[0].Title = false, "synthetic title"
+			s.data[app.Key()] = bad
+			m.Poll(t.Context())
+			if confirmed, err := ConfirmedPublic(o.StatePath); err != nil || confirmed[app.Key()] != tc.wantFirst {
+				t.Fatalf("guard=%v err=%v", confirmed, err)
+			}
+
+			bad.Identity = tc.now
+			s.data[app.Key()] = bad
+			s.data[old.Key()] = model.RepoData{Ref: old, Identity: tc.now}
+			delete(s.errs, old.Key())
+			r.err = nil
+			m = mustNew(t, o)
+			m.Poll(t.Context())
+			m.Poll(t.Context())
+			events := m.Snapshot().Events
+			if len(events) != 1 || events[0].Title != "synthetic title" || len(r.attempted) != 2 || len(r.got) != 1 {
+				t.Fatalf("events=%v attempts=%v sent=%v", events, r.attempted, r.got)
+			}
+			for i, detail := range []bool{tc.wantFirst, tc.wantRetry} {
+				want := events[0]
+				if !detail {
+					want = notify.Redact(want)
+				}
+				if !reflect.DeepEqual(r.attempted[i], want) {
+					t.Errorf("시도 %d: got=%v want=%v", i+1, r.attempted[i], want)
+				}
+			}
+		})
+	}
+}
+
+func TestRetryKeepsDetectionPolicy(t *testing.T) {
+	rel := model.RepoRef{Owner: "Octo", Name: "App", Branch: "release"}
+	for name, tc := range map[string]struct {
+		atDetection         model.Visibility
+		privateNow          bool
+		restart             bool
+		allowThen, allowNow bool
+		wantDetails         bool
+	}{
+		"다른 브랜치 비공개":   {atDetection: model.VisibilityPrivate},
+		"다른 브랜치 미확인":   {atDetection: model.VisibilityUnknown},
+		"재시작 후 비공개 해제": {atDetection: model.VisibilityPrivate, restart: true},
+		"재시작 후 조회 복구":  {atDetection: model.VisibilityUnknown, restart: true},
+		"재시작 후 비공개 전환": {atDetection: model.VisibilityPublic, restart: true, privateNow: true},
+		"두 시점 모두 공개":   {atDetection: model.VisibilityPublic, restart: true, wantDetails: true},
+		"뒤늦게 상세 허용":    {atDetection: model.VisibilityPrivate, restart: true, allowNow: true},
+		"상세 허용 취소":     {atDetection: model.VisibilityPrivate, restart: true, allowThen: true},
+		"계속 상세 허용":     {atDetection: model.VisibilityPrivate, restart: true, allowThen: true, allowNow: true, wantDetails: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newSource(model.RepoData{Ref: app, Identity: appIdentity})
+			s.data[rel.Key()] = model.RepoData{Identity: appIdentity, Ref: rel}
+			r := &recorder{name: "Webhook", err: errors.New("503")}
+			o := opts(s, filepath.Join(t.TempDir(), "state.json"), r)
+			o.Refs = append(o.Refs, rel)
+			o.PrivateDetails = tc.allowThen
+			m := mustNew(t, o)
+			m.Poll(t.Context())
+
+			bad := appData(2, "failure")
+			bad.Private, bad.Runs[0].Title = false, "synthetic title"
+			s.data[app.Key()] = bad
+			s.data[rel.Key()] = model.RepoData{Identity: appIdentity, Ref: rel, Private: tc.atDetection == model.VisibilityPrivate}
+			if tc.atDetection == model.VisibilityUnknown {
+				s.errs[rel.Key()] = errors.New("404")
+			}
+			m.Poll(t.Context())
+			if len(m.Snapshot().NotifyErrors) != 1 {
+				t.Fatal("첫 전송 실패가 기록되지 않음")
+			}
+
+			s.data[rel.Key()] = model.RepoData{Identity: appIdentity, Ref: rel, Private: tc.privateNow}
+			delete(s.errs, rel.Key())
+			if tc.restart {
+				o.PrivateDetails = tc.allowNow
+				m = mustNew(t, o)
+			}
+			r.err = nil
+			m.Poll(t.Context())
+			events := m.Snapshot().Events
+			if len(events) != 1 || events[0].Title != bad.Runs[0].Title {
+				t.Fatal("로컬 기록은 그대로여야 한다")
+			}
+			want := events[0]
+			if !tc.wantDetails {
+				want = notify.Redact(want)
+			}
+			if len(r.got) != 1 || !reflect.DeepEqual(r.got[0], want) {
+				t.Errorf("재전송=%+v, want %+v", r.got, want)
+			}
+		})
 	}
 }
 
@@ -442,7 +576,7 @@ func TestRetryWhilePausedDoesNotRevealDetails(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			now := t0
 			s := newSource(public(1, "success"))
-			s.data[other.Key()] = model.RepoData{Ref: other}
+			s.data[other.Key()] = model.RepoData{Ref: other, Identity: model.RepoIdentity{ID: 8034, FullName: other.FullName()}}
 			chans := []*recorder{{name: "A"}, {name: "B"}, {name: "C"}}
 			o := opts(s, "", chans[0], chans[1], chans[2])
 			ordered := &orderedSource{source: s, first: app.Key()}

@@ -12,7 +12,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"strings"
 	"time"
@@ -81,8 +80,6 @@ type file struct {
 	} `json:"notify"`
 }
 
-var repoName = regexp.MustCompile(`^([A-Za-z0-9][A-Za-z0-9_-]*)/([A-Za-z0-9._-]+)$`)
-
 // Parse는 설정을 검증한다. 비밀정보로 보이는 값이 있으면 내용을 드러내지 않고 거부한다.
 func Parse(b []byte) (Config, error) {
 	if kind := secret.Find(string(b)); kind != "" {
@@ -130,11 +127,11 @@ func Parse(b []byte) (Config, error) {
 	}
 	seen := map[string]bool{}
 	for i, r := range f.Repositories {
-		m := repoName.FindStringSubmatch(r.Name)
-		if m == nil || m[2] == "." || m[2] == ".." {
+		ref, ok := model.ParseRepoName(r.Name)
+		if !ok {
 			return Config{}, fmt.Errorf("repositories[%d].name은 \"소유자/저장소\" 형식이어야 합니다: %q", i, r.Name)
 		}
-		ref := model.RepoRef{Owner: m[1], Name: m[2], Branch: r.Branch}
+		ref.Branch = r.Branch
 		if seen[ref.Key()] {
 			return Config{}, fmt.Errorf("repositories[%d]가 중복입니다: %q", i, r.Name)
 		}
