@@ -1,0 +1,12 @@
+# 빌드에 필요한 Go 소스와 내장 웹 파일만 보낸다.
+**
+!go.mod
+!cmd/gh-ci-monitor/main.go
+!internal/*/*.go
+internal/*/*_test.go
+!internal/web/static/index.html
+!internal/web/static/app.js
+!internal/web/static/i18n.js
+!internal/web/static/prefs.js
+!internal/web/static/style.css
+!internal/web/static/icon.svg
