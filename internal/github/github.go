@@ -125,6 +125,9 @@ func (c *Client) get(ctx context.Context, path string, out any) error {
 	}
 	defer resp.Body.Close()
 	c.recordRate(resp.Header)
+	if info, ok := out.(*repoInfo); ok && resp.Request.URL.Path != req.URL.Path {
+		info.redirect = resp.Request.URL.Path
+	}
 
 	switch {
 	case resp.StatusCode == http.StatusNotModified && hit:
@@ -218,37 +221,51 @@ type apiRun struct {
 	} `json:"head_repository"`
 }
 
+type repoInfo struct {
+	model.RepoIdentity
+	Private       *bool           `json:"private"`
+	Visibility    json.RawMessage `json:"visibility"`
+	DefaultBranch string          `json:"default_branch"`
+	URL           string          `json:"html_url"`
+	redirect      string
+}
+
 // Fetch는 저장소 하나의 실행, 실패 Job, 배포 상태를 조회한다.
 // 배포나 Job만 실패하면 부분 데이터로 처리하고, 요청 한도 오류는 항상 그대로 올린다.
 func (c *Client) Fetch(ctx context.Context, ref model.RepoRef) (model.RepoData, error) {
 	root := "/repos/" + url.PathEscape(ref.Owner) + "/" + url.PathEscape(ref.Name)
-	var info struct {
-		FullName      string `json:"full_name"`
-		Private       *bool  `json:"private"`
-		DefaultBranch string `json:"default_branch"`
-		URL           string `json:"html_url"`
-	}
+	var info repoInfo
 	if err := c.get(ctx, root, &info); err != nil {
 		return model.RepoData{}, err
 	}
-	// 누락과 null을 공개(false)로 해석하면 guard와 대기 중인 알림의 보호가 풀린다.
-	if info.Private == nil {
-		return model.RepoData{}, model.NewProblem(model.MsgBadResponse, "private")
+	if info.redirect != "" {
+		// 301의 최종 대상과 본문이 다르면 다른 저장소의 공개 여부를 적용하지 않는다.
+		base, err := url.Parse(c.base)
+		if err != nil || (info.redirect != base.Path+"/repositories/"+strconv.FormatInt(info.ID, 10) &&
+			!strings.EqualFold(info.redirect, base.Path+"/repos/"+info.FullName)) {
+			return model.RepoData{}, model.NewProblem(model.MsgBadResponse, "repository")
+		}
 	}
-	data := model.RepoData{Ref: ref, Private: *info.Private, URL: safeURL(info.URL), Branch: ref.Branch}
+	// 이후 조회에 실패해도 같은 저장소의 다른 등록 건을 보호할 수 있도록 식별자를 돌려준다.
+	data := model.RepoData{Ref: ref, Identity: info.RepoIdentity, URL: safeURL(info.URL), Branch: ref.Branch}
+	if info.Private == nil {
+		return data, model.NewProblem(model.MsgBadResponse, "private")
+	}
+	// visibility를 제공했다면 명시적인 public만 허용한다. internal, null, 알 수 없는 값도 보호한다.
+	data.Private = *info.Private || info.Visibility != nil && string(info.Visibility) != `"public"`
 	if data.Branch == "" {
 		data.Branch = info.DefaultBranch
 	}
 
 	active, err := c.activeWorkflows(ctx, root)
 	if err != nil && fatal(ctx, err) {
-		return model.RepoData{}, err
+		return data, err
 	}
 	known := err == nil
 	src := runSource{root: root, repo: info.FullName}
 	list, err := c.listRuns(ctx, src, "/actions/runs", data.Branch, 100)
 	if err != nil {
-		return model.RepoData{}, err
+		return data, err
 	}
 	for _, r := range list.runs {
 		// 삭제되거나 비활성화된 워크플로의 마지막 실패가 영원히 "실패"로 남지 않게 한다.
@@ -258,7 +275,7 @@ func (c *Client) Fetch(ctx context.Context, ref model.RepoRef) (model.RepoData, 
 	}
 	if !list.complete {
 		if err := c.fillMissing(ctx, src, active, known, &data); err != nil {
-			return model.RepoData{}, err
+			return data, err
 		}
 	}
 
@@ -267,20 +284,20 @@ func (c *Client) Fetch(ctx context.Context, ref model.RepoRef) (model.RepoData, 
 	c.mu.Unlock()
 	jobs := &jobStore{client: c, root: root, prev: prev, keep: map[string]jobList{}}
 	if err := jobs.loadFailures(ctx, data.Runs); err != nil {
-		return model.RepoData{}, err
+		return data, err
 	}
 
 	data.Deployments, err = c.deployments(ctx, root)
 	if err != nil {
 		if fatal(ctx, err) {
-			return model.RepoData{}, err
+			return data, err
 		}
 		data.Deployments, data.DeploymentsError = nil, deploymentsMessage(err)
 	}
 	for _, rule := range c.DeployRules[ref.Key()] {
 		d, err := c.checkDeploy(ctx, src, rule, active, known, data, jobs)
 		if err != nil {
-			return model.RepoData{}, err
+			return data, err
 		}
 		data.Deployments = append(data.Deployments, d)
 	}

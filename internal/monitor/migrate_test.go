@@ -15,7 +15,7 @@ import (
 )
 
 // testdata의 파일은 상태 형식 1~3을 쓰던 커밋(9cb6a00, 0b1e714, 89e466f)을 실제로 빌드해
-// 가짜 API로 만든 것이다. 4는 e1485f3에서 가상 Source와 실패한 Webhook으로 만들었다.
+// 가짜 API로 만든 것이다. 4와 5는 각각 e1485f3, cad86d8에서 가상 Source와 실패한 Webhook으로 만들었다.
 // vault는 Private으로 확인된 뒤 404가 되었고, site는 실패 알림 2건을 전송하지 못한 상태다.
 var (
 	vault = model.RepoRef{Owner: "acme-demo", Name: "vault"}
@@ -46,7 +46,7 @@ func legacy(t *testing.T, version int) (Options, *source, *recorder) {
 }
 
 func TestUpgradeKeepsPrivacyAndPendingAlerts(t *testing.T) {
-	for v := 1; v <= 4; v++ {
+	for v := 1; v <= 5; v++ {
 		t.Run(fmt.Sprintf("v%d", v), func(t *testing.T) {
 			o, _, r := legacy(t, v)
 			m := mustNew(t, o)
@@ -58,8 +58,8 @@ func TestUpgradeKeepsPrivacyAndPendingAlerts(t *testing.T) {
 				t.Errorf("vault=%q, 기존 Private 판정을 유지해야 한다", repos[0].Visibility)
 			}
 			want := model.VisibilityUnknown
-			if v == 4 {
-				want = model.VisibilityPublic // v4의 명시적 판정은 이관해도 유지한다.
+			if v >= 4 {
+				want = model.VisibilityPublic // v4부터 명시한 판정은 이관해도 유지한다.
 			}
 			if repos[1].Visibility != want {
 				t.Errorf("site=%q, want %q", repos[1].Visibility, want)
@@ -88,7 +88,7 @@ func TestUpgradeKeepsPrivacyAndPendingAlerts(t *testing.T) {
 }
 
 func TestUpgradeRedactsPendingEvenAfterPublicConfirmation(t *testing.T) {
-	for v := 1; v <= 4; v++ {
+	for v := 1; v <= 5; v++ {
 		t.Run(fmt.Sprintf("v%d", v), func(t *testing.T) {
 			o, s, r := legacy(t, v)
 			o.PrivateDetails = true // 지금의 허용으로 과거 동의까지 가정하지 않는다.
@@ -99,10 +99,15 @@ func TestUpgradeRedactsPendingEvenAfterPublicConfirmation(t *testing.T) {
 			}
 			// 저장된 실행과 배포를 그대로 다시 조회한 상황
 			st := m.st.Repos[site.Key()]
-			s.data[site.Key()] = model.RepoData{Ref: site, Branch: "main", Runs: st.Runs, Deployments: st.Deployments}
+			s.data[vault.Key()] = model.RepoData{Ref: vault, Identity: model.RepoIdentity{ID: 7034, FullName: "acme-demo/new-site"}}
+			delete(s.errs, vault.Key())
+			s.data[site.Key()] = model.RepoData{Ref: site, Identity: s.data[vault.Key()].Identity, Branch: "main", Runs: st.Runs, Deployments: st.Deployments}
 			delete(s.errs, site.Key())
 			m.Poll(context.Background())
 			m.Poll(context.Background())
+			if public, err := ConfirmedPublic(o.StatePath); err != nil || !public[site.Key()] {
+				t.Fatalf("현재 공개가 확인되어야 한다: %v, %v", public, err)
+			}
 			if len(r.got) != 2 || !reflect.DeepEqual(r.got, want) {
 				t.Errorf("이관한 2건만 상세 없이 한 번씩 보내야 한다: %+v", r.got)
 			}
