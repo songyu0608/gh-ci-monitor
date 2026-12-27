@@ -3,6 +3,7 @@ package demo
 import (
 	"context"
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -115,5 +116,50 @@ func TestRunsAreNewestFirstAndStable(t *testing.T) {
 		if i > 0 && a.Runs[i].CreatedAt.After(a.Runs[i-1].CreatedAt) {
 			t.Fatal("최신순이 아님")
 		}
+	}
+}
+
+// docs/DEMO.md에서 같은 저장소를 '문제 있음'과 '실행 중' 양쪽에서 확인한다.
+func TestStorefrontQueuedRunAndFailedDeploy(t *testing.T) {
+	s := New(anchor)
+	for _, tc := range []struct {
+		after  time.Duration
+		status string
+		health model.Health
+		latest int
+	}{
+		{0, "queued", model.HealthFailing, 1284},
+		{2*time.Minute - time.Second, "queued", model.HealthFailing, 1284},
+		{2 * time.Minute, "in_progress", model.HealthFailing, 1284},
+		{8 * time.Minute, "completed", model.HealthPassing, 1285},
+	} {
+		t.Run(tc.status+"-"+tc.after.String(), func(t *testing.T) {
+			s.Freeze(anchor.Add(tc.after))
+			r := statuses(t, s)["storefront-web"]
+			running := tc.status != "completed"
+			if r.Health != tc.health || r.Running != running {
+				t.Errorf("health=%s running=%v", r.Health, r.Running)
+			}
+			i := slices.IndexFunc(r.Runs, func(run model.Run) bool { return run.Workflow == "CI" })
+			if i < 0 || r.Runs[i].Number != 1285 || r.Runs[i].Status != tc.status {
+				t.Fatalf("가장 최근 실행은 CI #1285 (%s)여야 함", tc.status)
+			}
+			if running && (r.Runs[i].Conclusion != "" || !r.Runs[i].CompletedAt.IsZero()) {
+				t.Error("끝나지 않은 실행에 결과가 있음")
+			}
+			ci := slices.IndexFunc(r.Workflows, func(w model.WorkflowStatus) bool { return w.Name == "CI" })
+			if ci < 0 {
+				t.Fatal("CI 워크플로가 없음")
+			}
+			w := r.Workflows[ci]
+			if w.Running != running || w.Health != tc.health || w.Latest == nil || w.Latest.Number != tc.latest {
+				t.Errorf("CI 판정 근거는 #%d여야 함", tc.latest)
+			}
+			if !slices.ContainsFunc(r.Deployments, func(d model.Deployment) bool {
+				return d.Environment == "staging" && d.Source == model.DeployFromGitHub && d.Failed()
+			}) {
+				t.Error("CI 결과와 무관하게 staging 배포 실패가 남아야 함")
+			}
+		})
 	}
 }
