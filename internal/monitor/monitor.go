@@ -46,6 +46,17 @@ type Options struct {
 	Logger              *slog.Logger
 }
 
+func (o Options) notifyEnabled(kind model.EventKind) bool {
+	switch kind {
+	case model.EventCIRecovery:
+		return o.NotifyRecovery
+	case model.EventDeployFailure:
+		return o.NotifyDeployFailure
+	default:
+		return true
+	}
+}
+
 type Monitor struct {
 	opt     Options
 	trigger chan struct{}
@@ -95,7 +106,10 @@ func (m *Monitor) prune() {
 		}
 	}
 	m.st.Events = slices.DeleteFunc(m.st.Events, func(e model.Event) bool { return !keep[e.RepoKey] })
-	m.st.Pending = slices.DeleteFunc(m.st.Pending, func(d delivery) bool { return !keep[d.Event.RepoKey] })
+	// 재시작 전에 끈 알림은 대기 목록에서만 빼고 화면 기록은 남긴다.
+	m.st.Pending = slices.DeleteFunc(m.st.Pending, func(d delivery) bool {
+		return !keep[d.Event.RepoKey] || !m.opt.notifyEnabled(d.Event.Kind)
+	})
 }
 
 func emptyStatus(ref model.RepoRef) model.RepoStatus {
@@ -221,7 +235,7 @@ func (m *Monitor) apply(results []result, now time.Time, confirmed map[string]mo
 		for _, e := range events {
 			m.st.Events = append(m.st.Events, e)
 			m.opt.Logger.Info("이벤트 감지", "종류", e.Kind, "대상", e.RepoKey)
-			if e.Kind == model.EventCIRecovery && !m.opt.NotifyRecovery || e.Kind == model.EventDeployFailure && !m.opt.NotifyDeployFailure {
+			if !m.opt.notifyEnabled(e.Kind) {
 				continue
 			}
 			for _, n := range m.opt.Notifiers {

@@ -221,6 +221,42 @@ func TestNotifyOptionsFilterDeliveryButKeepHistory(t *testing.T) {
 	}
 }
 
+func TestRestartDropsOnlyDisabledRetries(t *testing.T) {
+	for _, disabled := range []model.EventKind{model.EventCIRecovery, model.EventDeployFailure} {
+		t.Run(string(disabled), func(t *testing.T) {
+			s := newSource(appData(1, "failure"))
+			ok, bad := &recorder{name: "A"}, &recorder{name: "B", err: errors.New("503")}
+			o := opts(s, filepath.Join(t.TempDir(), "state.json"), ok, bad)
+			m := mustNew(t, o)
+			m.Poll(t.Context())
+			d := appData(2, "success")
+			d.Deployments = []model.Deployment{{ID: "1", State: "failure", UpdatedAt: t0}}
+			s.data[app.Key()] = d
+			m.Poll(t.Context())
+			if len(ok.got) != 2 || len(bad.attempted) != 1 || len(m.st.Pending) != 2 {
+				t.Fatalf("sent=%v attempts=%v pending=%v", ok.got, bad.attempted, m.st.Pending)
+			}
+
+			o.NotifyRecovery = disabled != model.EventCIRecovery
+			o.NotifyDeployFailure = disabled != model.EventDeployFailure
+			bad.err = nil
+			m = mustNew(t, o)
+			m.Poll(t.Context())
+			if len(bad.got) != 1 || bad.got[0].Kind == disabled || !bad.got[0].Private || bad.got[0].Repo == app.FullName() {
+				t.Fatalf("재시도 결과=%v", bad.got)
+			}
+
+			// 다시 켜도 취소한 알림이나 이미 보낸 알림은 되살아나지 않는다.
+			o.NotifyRecovery, o.NotifyDeployFailure = true, true
+			m = mustNew(t, o)
+			m.Poll(t.Context())
+			if len(ok.got) != 2 || len(bad.got) != 1 || len(m.Snapshot().Events) != 2 {
+				t.Errorf("sent=%v retries=%v events=%v", ok.got, bad.got, m.Snapshot().Events)
+			}
+		})
+	}
+}
+
 func TestRateLimitPausesPolling(t *testing.T) {
 	s := newSource(appData(1, "success"))
 	m := mustNew(t, opts(s, ""))
