@@ -1,0 +1,76 @@
+name: Docker demo
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-demo-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: 데모 빌드와 정적 파일 추출
+        shell: bash
+        run: |
+          docker version --format 'Docker Engine {{.Server.Version}}'
+          # 허용 목록에서 제외된 파일이 내장 웹 파일에 섞이지 않아야 한다.
+          touch internal/web/static/ci-excluded.txt
+          build=(docker build --network=none -f docker/demo/Dockerfile)
+          "${build[@]}" --target build --load -t demo:build .
+          "${build[@]}" --load -t demo:site .
+          "${build[@]}" --output "type=local,dest=$RUNNER_TEMP/demo-site" .
+          docker image inspect demo:site | jq -ce '.[0].Config |
+            select(.User == "65532:65532" and (.ExposedPorts | length == 0) and
+                   (.Entrypoint | length == 0) and (.Cmd | length == 0)) |
+            {User, ExposedPorts, Entrypoint, Cmd}'
+
+      - name: 네트워크 없이 비루트 사용자로 다시 내보내기
+        shell: bash
+        run: |
+          # 최종 scratch 단계에는 실행 파일이 없으므로 build 단계에서 실행한다.
+          docker run --name demo-check --pull=never --network=none \
+            --cap-drop=ALL --security-opt=no-new-privileges demo:build sh -ec '
+              echo "UID=$(id -u)"
+              test "$(id -u)" = 65532
+              test ! -e internal/web/static/ci-excluded.txt
+              go run ./cmd/gh-ci-monitor export -out /tmp/fresh
+            '
+          docker container inspect demo-check | jq -ce '.[0] |
+            select(.State.ExitCode == 0 and (.Config.ExposedPorts | length == 0)) |
+            .HostConfig |
+            select(.NetworkMode == "none" and .PublishAllPorts != true and (.PortBindings | length == 0)) |
+            {NetworkMode, PublishAllPorts, PortBindings}'
+          docker cp demo-check:/tmp/fresh "$RUNNER_TEMP/demo-run"
+          docker rm demo-check
+
+      - name: 두 결과물의 파일 목록과 가상 데이터 검사
+        shell: bash
+        run: |
+          assets=(app.js i18n.js icon.svg index.html prefs.js style.css)
+          for site in "$RUNNER_TEMP/demo-site" "$RUNNER_TEMP/demo-run"; do
+            diff -u <(printf '%s\n' api api/snapshot.json "${assets[@]}" | sort) \
+                    <(find "$site" -mindepth 1 -printf '%P\n' | sort)
+            for file in "${assets[@]}"; do
+              cmp "internal/web/static/$file" "$site/$file"
+            done
+            jq -e '
+              .demo == true and .static == true and
+              (.repos | type == "array" and length > 0) and
+              (.events | type == "array" and length > 0) and
+              all(.repos[]; .owner == "acme-demo" and .url == null) and
+              all(.events[]; .repo | startswith("acme-demo/"))
+            ' "$site/api/snapshot.json"
+            jq -c '{demo, static, repos: (.repos|length), events: (.events|length)}' "$site/api/snapshot.json"
+          done
