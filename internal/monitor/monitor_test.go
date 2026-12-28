@@ -257,6 +257,32 @@ func TestRestartDropsOnlyDisabledRetries(t *testing.T) {
 	}
 }
 
+func TestDisabledRetryStaysCancelledIfFirstPollStops(t *testing.T) {
+	s := newSource(appData(1, "failure"))
+	r := &recorder{name: "A", err: errors.New("503")}
+	o := opts(s, filepath.Join(t.TempDir(), "state.json"), r)
+	m := mustNew(t, o)
+	m.Poll(t.Context())
+	s.data[app.Key()] = appData(2, "success")
+	m.Poll(t.Context())
+	if len(m.st.Pending) != 1 || m.st.Pending[0].Event.Kind != model.EventCIRecovery {
+		t.Fatalf("복구 알림이 대기 중이어야 한다: %v", m.st.Pending)
+	}
+
+	// 복구 알림을 끈 서버가 첫 조회를 완료하지 못하고 종료된다.
+	o.NotifyRecovery = false
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	mustNew(t, o).Run(ctx)
+
+	o.NotifyRecovery, r.err = true, nil
+	m = mustNew(t, o)
+	m.Poll(t.Context())
+	if len(r.got) != 0 || len(m.Snapshot().Events) != 1 {
+		t.Fatalf("취소한 알림은 기록에만 남아야 한다: sent=%v events=%v", r.got, m.Snapshot().Events)
+	}
+}
+
 func TestRateLimitPausesPolling(t *testing.T) {
 	s := newSource(appData(1, "success"))
 	m := mustNew(t, opts(s, ""))

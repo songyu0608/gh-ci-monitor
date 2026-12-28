@@ -58,9 +58,10 @@ func (o Options) notifyEnabled(kind model.EventKind) bool {
 }
 
 type Monitor struct {
-	opt     Options
-	trigger chan struct{}
-	pollMu  sync.Mutex // 조회가 겹치지 않게 한다
+	opt               Options
+	trigger           chan struct{}
+	pollMu            sync.Mutex // 조회가 겹치지 않게 한다
+	savePrunedPending bool
 
 	mu         sync.RWMutex
 	st         persisted
@@ -79,6 +80,7 @@ func New(opt Options) (*Monitor, error) {
 	}
 	m := &Monitor{opt: opt, trigger: make(chan struct{}, 1), st: st, notifyErrs: map[string]model.Message{}}
 	m.prune()
+	m.savePrunedPending = len(m.st.Pending) != len(st.Pending)
 	return m, nil
 }
 
@@ -159,6 +161,12 @@ type result struct {
 func (m *Monitor) Poll(ctx context.Context) {
 	m.pollMu.Lock()
 	defer m.pollMu.Unlock()
+
+	// 첫 조회 중 서버가 종료돼도 다음 시작 때 취소한 알림이 되살아나지 않게 한다.
+	if m.savePrunedPending {
+		m.save()
+		m.savePrunedPending = false
+	}
 
 	now := m.opt.Now()
 	m.mu.RLock()
