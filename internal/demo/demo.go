@@ -37,8 +37,9 @@ type workflow struct {
 	name   string
 	offset time.Duration // k=0 실행의 시작 시각 (anchor 기준)
 	period time.Duration
-	dur    time.Duration
-	number int // k=0의 실행 번호
+	dur    time.Duration // 대기를 포함한 전체 시간
+	queue  time.Duration // 실행 초반에 대기하는 시간
+	number int           // k=0의 실행 번호
 	event  string
 	fail   failure
 	fails  func(k int) bool
@@ -67,10 +68,11 @@ var repos = []repo{
 	{
 		name: "storefront-web",
 		workflows: []workflow{
-			{name: "CI", offset: -25 * time.Minute, period: 95 * time.Minute, dur: 9 * time.Minute, number: 1284, event: "push",
-				fail: failure{"e2e (chromium)", "Run checkout scenario", 7, "failure"}, fails: at(0, -7, -15, -16), cancel: at(-4)},
-			{name: "Lint", offset: -25 * time.Minute, period: 95 * time.Minute, dur: 2 * time.Minute, number: 1301, event: "push",
-				fail: failure{"eslint", "Run eslint", 4, "failure"}, fails: at(-11)},
+			// 직전 CI #1284의 실패는 #1285가 대기하고 실행되는 동안에도 남는다.
+			{name: "CI", offset: -time.Minute, period: 95 * time.Minute, dur: 9 * time.Minute, queue: 3 * time.Minute, number: 1285, event: "push",
+				fail: failure{"e2e (chromium)", "Run checkout scenario", 7, "failure"}, fails: at(-1, -8, -16, -17), cancel: at(-5)},
+			{name: "Lint", offset: -time.Minute, period: 95 * time.Minute, dur: 2 * time.Minute, number: 1302, event: "push",
+				fail: failure{"eslint", "Run eslint", 4, "failure"}, fails: at(-12)},
 		},
 		deploys: []deployment{
 			{env: "production", ref: "v2.14.0", start: -29 * time.Hour, end: -29*time.Hour + 6*time.Minute, state: "success"},
@@ -252,6 +254,8 @@ func (s *Source) runs(name string, wfID int64, w workflow, now time.Time) []mode
 			case w.cancel != nil && w.cancel(k):
 				run.Conclusion = "cancelled"
 			}
+		} else if now.Before(start.Add(w.queue)) {
+			run.Status = "queued"
 		}
 		out = append(out, run)
 	}
