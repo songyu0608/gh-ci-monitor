@@ -46,10 +46,22 @@ type Options struct {
 	Logger              *slog.Logger
 }
 
+func (o Options) notifyEnabled(kind model.EventKind) bool {
+	switch kind {
+	case model.EventCIRecovery:
+		return o.NotifyRecovery
+	case model.EventDeployFailure:
+		return o.NotifyDeployFailure
+	default:
+		return true
+	}
+}
+
 type Monitor struct {
-	opt     Options
-	trigger chan struct{}
-	pollMu  sync.Mutex // 조회가 겹치지 않게 한다
+	opt               Options
+	trigger           chan struct{}
+	pollMu            sync.Mutex // 조회가 겹치지 않게 한다
+	savePrunedPending bool
 
 	mu         sync.RWMutex
 	st         persisted
@@ -68,6 +80,7 @@ func New(opt Options) (*Monitor, error) {
 	}
 	m := &Monitor{opt: opt, trigger: make(chan struct{}, 1), st: st, notifyErrs: map[string]model.Message{}}
 	m.prune()
+	m.savePrunedPending = len(m.st.Pending) != len(st.Pending)
 	return m, nil
 }
 
@@ -95,7 +108,10 @@ func (m *Monitor) prune() {
 		}
 	}
 	m.st.Events = slices.DeleteFunc(m.st.Events, func(e model.Event) bool { return !keep[e.RepoKey] })
-	m.st.Pending = slices.DeleteFunc(m.st.Pending, func(d delivery) bool { return !keep[d.Event.RepoKey] })
+	// 재시작 전에 끈 알림은 대기 목록에서만 빼고 화면 기록은 남긴다.
+	m.st.Pending = slices.DeleteFunc(m.st.Pending, func(d delivery) bool {
+		return !keep[d.Event.RepoKey] || !m.opt.notifyEnabled(d.Event.Kind)
+	})
 }
 
 func emptyStatus(ref model.RepoRef) model.RepoStatus {
@@ -145,6 +161,12 @@ type result struct {
 func (m *Monitor) Poll(ctx context.Context) {
 	m.pollMu.Lock()
 	defer m.pollMu.Unlock()
+
+	// 첫 조회 중 서버가 종료돼도 다음 시작 때 취소한 알림이 되살아나지 않게 한다.
+	if m.savePrunedPending {
+		m.save()
+		m.savePrunedPending = false
+	}
 
 	now := m.opt.Now()
 	m.mu.RLock()
@@ -221,7 +243,7 @@ func (m *Monitor) apply(results []result, now time.Time, confirmed map[string]mo
 		for _, e := range events {
 			m.st.Events = append(m.st.Events, e)
 			m.opt.Logger.Info("이벤트 감지", "종류", e.Kind, "대상", e.RepoKey)
-			if e.Kind == model.EventCIRecovery && !m.opt.NotifyRecovery || e.Kind == model.EventDeployFailure && !m.opt.NotifyDeployFailure {
+			if !m.opt.notifyEnabled(e.Kind) {
 				continue
 			}
 			for _, n := range m.opt.Notifiers {

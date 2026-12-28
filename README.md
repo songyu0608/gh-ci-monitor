@@ -70,11 +70,13 @@ go build -o gh-ci-monitor ./cmd/gh-ci-monitor
 | `repositories[].branch` | 기본 브랜치 | 모니터링할 브랜치. 여러 브랜치를 보려면 같은 저장소를 브랜치별로 등록 |
 | `repositories[].public` | `false` | 공개해도 되는 저장소. 마지막 조회에서도 Public으로 확인되면 `guard`의 이름 검사에서 제외 |
 | `repositories[].deploy` | 없음 | 배포로 볼 Actions 단계. [아래](#actions에서-직접-배포하는-경우) 참고 |
-| `notify.recovery` | `true` | 복구 알림 전송 |
-| `notify.deploy_failure` | `true` | 배포 실패 알림 전송 |
+| `notify.recovery` | `true` | CI 복구 알림을 외부 채널로 전송 |
+| `notify.deploy_failure` | `true` | 배포 실패 알림을 외부 채널로 전송 |
 | `notify.private_details` | `false` | Private 저장소 알림에 이름, 제목, 링크를 포함 |
 | `api_base_url` | `https://api.github.com` | GitHub Enterprise Server는 `https://HOST/api/v3` |
 | `state_dir` | 사용자 캐시 디렉터리 | 상태 파일 위치 |
+
+외부 알림을 끄려면 해당 항목에 따옴표 없이 `false`를 쓰고 `serve`를 다시 시작하세요. 예를 들어 `"notify": { "recovery": false }`로 설정하면 CI 복구 알림은 전송에 실패해 대기 중이던 건까지 취소됩니다. CI 실패와 배포 실패 알림은 계속 보냅니다. 대시보드의 알림 기록과 브라우저 알림은 이 설정에 영향을 받지 않습니다.
 
 ### 2. 토큰
 
