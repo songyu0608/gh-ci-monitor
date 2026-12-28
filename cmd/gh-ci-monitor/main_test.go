@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/songyu0608/gh-ci-monitor/internal/model"
 )
@@ -142,6 +143,46 @@ func api(t *testing.T, conclusion string) string {
 	}))
 	t.Cleanup(s.Close)
 	return s.URL
+}
+
+func TestServeFiltersPendingNotifications(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now().UTC().Format(time.RFC3339)
+	state := fmt.Sprintf(`{"version":6,"alerts":{},"repos":{},"pending":[
+		{"channel":"Webhook","event":{"repo_key":"a/b","kind":"ci_recovery","occurred_at":%[1]q}},
+		{"channel":"Webhook","event":{"repo_key":"a/b","kind":"deploy_failure","occurred_at":%[1]q}},
+		{"channel":"Webhook","event":{"repo_key":"a/b","kind":"ci_failure","occurred_at":%[1]q}}
+	]}`, now)
+	if err := os.WriteFile(filepath.Join(dir, "state.json"), []byte(state), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	base := api(t, "success")
+	config := func(recovery string) string {
+		return writeConfig(t, fmt.Sprintf(`{"listen":"127.0.0.1:0","api_base_url":%q,"state_dir":%q,
+			"repositories":[{"name":"a/b"}],"notify":{"recovery":%s,"deploy_failure":false}}`, base, dir, recovery))
+	}
+	if code, _, msg := exec(t, nil, "check", "-config", config(`"false"`)); code != 2 || !strings.Contains(msg, "recovery") {
+		t.Fatalf("잘못된 설정: code=%d %s", code, msg)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	got := make(chan model.EventKind, 3)
+	hook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var e model.Event
+		if err := json.NewDecoder(r.Body).Decode(&e); err != nil {
+			t.Error(err)
+		}
+		got <- e.Kind
+		cancel() // 첫 전송 시도까지만 확인한다.
+	}))
+	defer hook.Close()
+	env := map[string]string{"GHCM_WEBHOOK_URL": hook.URL}
+	var out, logs bytes.Buffer
+	code := run(ctx, []string{"serve", "-config", config("false")}, func(k string) string { return env[k] }, &out, &logs)
+	if code != 0 || len(got) != 1 || <-got != model.EventCIFailure {
+		t.Fatalf("CI 실패만 전송해야 한다: code=%d %s", code, logs.String())
+	}
 }
 
 func TestCheckExitCodes(t *testing.T) {

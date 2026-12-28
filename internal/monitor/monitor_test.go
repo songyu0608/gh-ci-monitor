@@ -221,6 +221,68 @@ func TestNotifyOptionsFilterDeliveryButKeepHistory(t *testing.T) {
 	}
 }
 
+func TestRestartDropsOnlyDisabledRetries(t *testing.T) {
+	for _, disabled := range []model.EventKind{model.EventCIRecovery, model.EventDeployFailure} {
+		t.Run(string(disabled), func(t *testing.T) {
+			s := newSource(appData(1, "failure"))
+			ok, bad := &recorder{name: "A"}, &recorder{name: "B", err: errors.New("503")}
+			o := opts(s, filepath.Join(t.TempDir(), "state.json"), ok, bad)
+			m := mustNew(t, o)
+			m.Poll(t.Context())
+			d := appData(2, "success")
+			d.Deployments = []model.Deployment{{ID: "1", State: "failure", UpdatedAt: t0}}
+			s.data[app.Key()] = d
+			m.Poll(t.Context())
+			if len(ok.got) != 2 || len(bad.attempted) != 1 || len(m.st.Pending) != 2 {
+				t.Fatalf("sent=%v attempts=%v pending=%v", ok.got, bad.attempted, m.st.Pending)
+			}
+
+			o.NotifyRecovery = disabled != model.EventCIRecovery
+			o.NotifyDeployFailure = disabled != model.EventDeployFailure
+			bad.err = nil
+			m = mustNew(t, o)
+			m.Poll(t.Context())
+			if len(bad.got) != 1 || bad.got[0].Kind == disabled || !bad.got[0].Private || bad.got[0].Repo == app.FullName() {
+				t.Fatalf("재시도 결과=%v", bad.got)
+			}
+
+			// 다시 켜도 취소한 알림이나 이미 보낸 알림은 되살아나지 않는다.
+			o.NotifyRecovery, o.NotifyDeployFailure = true, true
+			m = mustNew(t, o)
+			m.Poll(t.Context())
+			if len(ok.got) != 2 || len(bad.got) != 1 || len(m.Snapshot().Events) != 2 {
+				t.Errorf("sent=%v retries=%v events=%v", ok.got, bad.got, m.Snapshot().Events)
+			}
+		})
+	}
+}
+
+func TestDisabledRetryStaysCancelledIfFirstPollStops(t *testing.T) {
+	s := newSource(appData(1, "failure"))
+	r := &recorder{name: "A", err: errors.New("503")}
+	o := opts(s, filepath.Join(t.TempDir(), "state.json"), r)
+	m := mustNew(t, o)
+	m.Poll(t.Context())
+	s.data[app.Key()] = appData(2, "success")
+	m.Poll(t.Context())
+	if len(m.st.Pending) != 1 || m.st.Pending[0].Event.Kind != model.EventCIRecovery {
+		t.Fatalf("복구 알림이 대기 중이어야 한다: %v", m.st.Pending)
+	}
+
+	// 복구 알림을 끈 서버가 첫 조회를 완료하지 못하고 종료된다.
+	o.NotifyRecovery = false
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	mustNew(t, o).Run(ctx)
+
+	o.NotifyRecovery, r.err = true, nil
+	m = mustNew(t, o)
+	m.Poll(t.Context())
+	if len(r.got) != 0 || len(m.Snapshot().Events) != 1 {
+		t.Fatalf("취소한 알림은 기록에만 남아야 한다: sent=%v events=%v", r.got, m.Snapshot().Events)
+	}
+}
+
 func TestRateLimitPausesPolling(t *testing.T) {
 	s := newSource(appData(1, "success"))
 	m := mustNew(t, opts(s, ""))
