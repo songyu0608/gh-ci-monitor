@@ -28,15 +28,21 @@ cd gh-ci-monitor
 go run ./cmd/gh-ci-monitor demo
 ```
 
-http://127.0.0.1:8090 을 엽니다. 1분 안에 `notification-worker`가 실패하고 몇 분 뒤 복구되어 알림 흐름을 볼 수 있습니다.
+[로컬 대시보드](http://127.0.0.1:8090/)를 엽니다. 1분 안에 `notification-worker`가 실패하고 몇 분 뒤 복구되어 알림 흐름을 볼 수 있습니다. [데모 실습](docs/DEMO.md)에서는 `storefront-web`에 실패와 실행 중이 함께 표시되는 이유를 확인합니다.
 
 개인용 `serve`의 기본 포트는 8080입니다. 같은 주소를 재사용해도 새 서버는 이전 탭의 조회 요청을 거부합니다. 서버를 다시 시작하면 주소와 실행 모드를 확인한 뒤 대시보드를 다시 여세요.
 
-정적 데모 사이트는 다음 명령으로 만듭니다. 결과물은 GitHub Pages 같은 정적 호스팅에 그대로 올릴 수 있습니다.
+### 정적 데모 내보내기
+
+`export`는 내보낼 파일과 이름이 같은 파일을 덮어쓰고, 그 밖의 파일은 그대로 둡니다. 이전 파일이 섞이지 않도록 매번 **새 빈 폴더**를 사용하세요. Linux와 macOS에서는 저장소 루트에서 다음 명령을 실행합니다.
 
 ```sh
-go run ./cmd/gh-ci-monitor export -out site
+site=$(mktemp -d) &&
+go run ./cmd/gh-ci-monitor export -out "$site" &&
+find "$site" -type f
 ```
+
+공유하기 전에 `index.html`, `app.js`, `i18n.js`, `prefs.js`, `style.css`, `icon.svg`, `api/snapshot.json`만 있는지 확인하세요. 정적 데모는 만든 시점의 가상 데이터를 보여 줍니다. Go 없이 만들려면 [Docker 실습](docs/DOCKER.md)을 참고하세요.
 
 ## 내 저장소 모니터링
 
